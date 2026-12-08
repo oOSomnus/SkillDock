@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 
 use crate::discovery::Shape;
 
@@ -113,23 +113,41 @@ pub(crate) fn parse_metadata(text: &str) -> Result<Metadata> {
     })
 }
 
-pub(crate) fn read_metadata(path: &Path) -> Result<Metadata> {
-    parse_metadata(&read_document(path)?)
+pub(crate) fn revision(source: &Path, shape: Shape) -> Result<blake3::Hash> {
+    package_revision(source, shape, true)
 }
 
-pub(crate) fn revision(source: &Path, shape: Shape) -> Result<blake3::Hash> {
+pub(crate) fn deletion_revision(source: &Path, shape: Shape) -> Result<blake3::Hash> {
+    let info = fs::symlink_metadata(source)?;
+    ensure!(
+        match shape {
+            Shape::Directory => info.is_dir(),
+            Shape::File => info.is_file(),
+        },
+        Text::new("The package type changed", "软件包类型已更改")
+    );
+    package_revision(source, shape, false)
+}
+
+fn package_revision(source: &Path, shape: Shape, validate_links: bool) -> Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
     match shape {
         Shape::Directory => {
-            let source = source.canonicalize()?;
-            let document = source.join(SKILL_FILE).canonicalize()?;
-            if !document.starts_with(&source) || !document.is_file() {
-                bail!(Text::new(
-                    "SKILL.md must be inside the skill folder",
-                    "SKILL.md 必须位于技能目录内"
-                ));
-            }
-            visit_pack(&source, &source, &mut hasher)?;
+            let canonical;
+            let source = if validate_links {
+                canonical = source.canonicalize()?;
+                let document = canonical.join(SKILL_FILE).canonicalize()?;
+                if !document.starts_with(&canonical) || !document.is_file() {
+                    bail!(Text::new(
+                        "SKILL.md must be inside the skill folder",
+                        "SKILL.md 必须位于技能目录内"
+                    ));
+                }
+                canonical.as_path()
+            } else {
+                source
+            };
+            visit_pack(source, source, &mut hasher, validate_links)?;
         }
         Shape::File => {
             hash_record(&mut hasher, b'd', Path::new(""), 0);
@@ -139,30 +157,36 @@ pub(crate) fn revision(source: &Path, shape: Shape) -> Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
-fn visit_pack(root: &Path, path: &Path, hasher: &mut blake3::Hasher) -> Result<()> {
+fn visit_pack(
+    root: &Path,
+    path: &Path,
+    hasher: &mut blake3::Hasher,
+    validate_links: bool,
+) -> Result<()> {
     let relative = path.strip_prefix(root)?;
     let info = fs::symlink_metadata(path)?;
     if info.is_dir() {
         // Directory permissions do not describe package content. File executable bits do.
         hash_record(hasher, b'd', relative, 0);
         for child in children(path)? {
-            visit_pack(root, &child, hasher)?;
+            visit_pack(root, &child, hasher, validate_links)?;
         }
     } else if info.is_symlink() {
         let link = fs::read_link(path)?;
-        if link.is_absolute()
-            || !path
-                .canonicalize()
-                .is_ok_and(|actual| actual.starts_with(root))
-            || !resolve_link(
-                path.parent().expect("package link has a parent"),
-                &link,
-                |part| {
-                    // Allow ../<this package>/... without visiting any other entry in its parent.
-                    part.starts_with(root) || root.parent() == Some(part)
-                },
-            )
-            .is_ok_and(|actual| actual.starts_with(root))
+        if validate_links
+            && (link.is_absolute()
+                || !path
+                    .canonicalize()
+                    .is_ok_and(|actual| actual.starts_with(root))
+                || !resolve_link(
+                    path.parent().expect("package link has a parent"),
+                    &link,
+                    |part| {
+                        // Allow ../<this package>/... without visiting any other entry in its parent.
+                        part.starts_with(root) || root.parent() == Some(part)
+                    },
+                )
+                .is_ok_and(|actual| actual.starts_with(root)))
         {
             bail!(Text::new(
                 format!(
@@ -178,8 +202,8 @@ fn visit_pack(root: &Path, path: &Path, hasher: &mut blake3::Hasher) -> Result<(
         hash_file(hasher, path, relative)?;
     } else {
         bail!(Text::new(
-            format!("Could not migrate a special file at {}", relative.display()),
-            format!("无法迁移特殊文件：{}", relative.display())
+            format!("Unsupported file type at {}", relative.display()),
+            format!("不支持的文件类型：{}", relative.display())
         ));
     }
     Ok(())

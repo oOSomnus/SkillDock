@@ -6,20 +6,24 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::Result;
-use gpui::{AppContext, Context, Entity, PathPromptOptions, Subscription, Window, actions};
+use gpui::{AppContext, Context, Entity, PathPromptOptions, Subscription, Task, Window, actions};
 use gpui_component::input::{InputEvent, InputState};
 use skilldock::{
     discovery::Environment,
     i18n::{Language, LocalizedContext, LocalizedText as Text},
     library::{
-        Appearance, Choice, Document, Entry, Library, LinkPlan, Report, SkillGroup, Snapshot,
+        Appearance, Choice, DeletePlan, DeleteTarget, Document, Entry, Library, LinkPlan, Report,
+        SkillGroup, Snapshot,
     },
 };
 
 actions!(skilldock, [Find, Save, Reload]);
+
+const SCAN_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq)]
 enum Selection {
@@ -42,6 +46,7 @@ struct Migration {
     choice: Choice,
     first_run: bool,
     group: Option<String>,
+    batch: Option<Box<Migration>>,
 }
 
 impl Migration {
@@ -68,6 +73,7 @@ enum Panel {
     Targets,
     AddRoot(Option<PathBuf>),
     Link(LinkPlan),
+    Delete(DeletePlan),
     History,
     Issues,
 }
@@ -84,10 +90,12 @@ pub struct Desktop {
     engine: Arc<Mutex<Option<Library>>>,
     data: PathBuf,
     snapshot: Snapshot,
+    pending_migrations: usize,
     initialized: bool,
     appearance: Appearance,
     language: Language,
     busy: bool,
+    work_epoch: u64,
     group: Option<String>,
     selection: Option<Selection>,
     document: Option<Document>,
@@ -103,7 +111,9 @@ pub struct Desktop {
     add_folder_visit: u64,
     folder_picker_visit: Option<u64>,
     notice: Option<(Text, bool)>,
+    scan_error: Option<Text>,
     report: Report,
+    _scan_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -135,14 +145,48 @@ impl Desktop {
             }
         }));
 
+        let engine = Arc::new(Mutex::new(None::<Library>));
+        let scan_engine = engine.clone();
+        let executor = cx.background_executor().clone();
+        let scan_task = cx.spawn_in(window, async move |view, cx| {
+            loop {
+                executor.timer(SCAN_INTERVAL).await;
+                let Ok(Ok(epoch)) = cx.update(|_, cx| {
+                    view.update(cx, |this, _| {
+                        (this.initialized && !this.busy).then_some(this.work_epoch)
+                    })
+                }) else {
+                    break;
+                };
+                let Some(epoch) = epoch else { continue };
+                let engine = scan_engine.clone();
+                let result = executor
+                    .spawn(async move { engine.try_lock().ok()?.as_ref().map(Library::snapshot) })
+                    .await;
+                let Some(result) = result else { continue };
+                let updated = cx.update(|window, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.work_epoch == epoch {
+                            this.receive_background_scan(result, window, cx);
+                        }
+                    })
+                });
+                if !matches!(updated, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        });
+
         let mut this = Self {
-            engine: Arc::new(Mutex::new(None)),
+            engine,
             data: PathBuf::new(),
             snapshot: Snapshot::default(),
+            pending_migrations: 0,
             initialized: false,
             appearance: Appearance::System,
             language,
             busy: false,
+            work_epoch: 0,
             group: None,
             selection: None,
             document: None,
@@ -158,7 +202,9 @@ impl Desktop {
             add_folder_visit: 0,
             folder_picker_visit: None,
             notice: None,
+            scan_error: None,
             report: Report::default(),
+            _scan_task: scan_task,
             _subscriptions: subscriptions,
         };
         this.refresh(window, cx);
@@ -176,6 +222,7 @@ impl Desktop {
             return;
         }
         self.busy = true;
+        self.work_epoch += 1;
         self.notice = None;
         cx.notify();
         let engine = self.engine.clone();
@@ -208,9 +255,6 @@ impl Desktop {
     }
 
     fn refresh(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.may_leave(cx) {
-            return;
-        }
         self.work(
             window,
             cx,
@@ -233,16 +277,63 @@ impl Desktop {
                 }
                 let show_first_run = !this.initialized && snapshot.first_run;
                 this.initialized = true;
+                if this.dirty(cx) {
+                    this.record_scan(&snapshot);
+                    return;
+                }
                 this.receive_snapshot(snapshot);
                 if show_first_run {
-                    this.show_migration(true, None);
+                    this.show_migration(true, None, None);
                 } else if let Panel::Migration(plan) = &this.panel {
-                    this.show_migration(plan.first_run, plan.group.clone());
+                    this.show_migration(plan.first_run, plan.group.clone(), plan.batch.clone());
                 } else if matches!(this.panel, Panel::Detail) {
                     this.load_selected(window, cx);
                 }
             },
         );
+    }
+
+    fn receive_background_scan(
+        &mut self,
+        result: Result<Snapshot>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(snapshot) => {
+                self.record_scan(&snapshot);
+                if !self.dirty(cx)
+                    && !matches!(
+                        self.panel,
+                        Panel::Migration(_) | Panel::Link(_) | Panel::Delete(_)
+                    )
+                {
+                    let selection = (self.group.clone(), self.selection.clone());
+                    let revision = self
+                        .document
+                        .as_ref()
+                        .map(|document| document.revision)
+                        .or_else(|| self.selected_document_revision());
+                    self.update_snapshot(snapshot);
+                    if selection != (self.group.clone(), self.selection.clone())
+                        || revision != self.selected_document_revision()
+                    {
+                        self.document = None;
+                        self.rendered = None;
+                        if matches!(self.panel, Panel::Detail) {
+                            self.load_selected(window, cx);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                self.scan_error = Some(
+                    Text::from_error(&error)
+                        .prefixed(Text::new("Could not scan skills", "无法扫描技能")),
+                )
+            }
+        }
+        cx.notify();
     }
 
     fn choose_appearance(
@@ -296,9 +387,19 @@ impl Desktop {
     }
 
     fn receive_snapshot(&mut self, snapshot: Snapshot) {
-        self.snapshot = snapshot;
         self.document = None;
         self.rendered = None;
+        self.record_scan(&snapshot);
+        self.update_snapshot(snapshot);
+    }
+
+    fn record_scan(&mut self, snapshot: &Snapshot) {
+        self.pending_migrations = snapshot.pending_migration_count();
+        self.scan_error = None;
+    }
+
+    fn update_snapshot(&mut self, snapshot: Snapshot) {
+        self.snapshot = snapshot;
         if !self
             .snapshot
             .groups
@@ -309,6 +410,9 @@ impl Desktop {
             self.selection = None;
         }
         self.normalize_selection();
+        if self.tab == Tab::Edit && !matches!(self.selection, Some(Selection::Library(_))) {
+            self.tab = Tab::Read;
+        }
     }
 
     fn group(&self) -> Option<&SkillGroup> {
@@ -316,6 +420,27 @@ impl Desktop {
             .groups
             .iter()
             .find(|group| Some(&group.name) == self.group.as_ref())
+    }
+
+    fn selected_document_revision(&self) -> Option<blake3::Hash> {
+        let group = self.group()?;
+        match self.selection.as_ref()? {
+            Selection::Library(id) => {
+                group
+                    .variants
+                    .iter()
+                    .find(|variant| &variant.id == id)?
+                    .document_revision
+            }
+            Selection::Source(path) => {
+                group
+                    .entries
+                    .iter()
+                    .find(|entry| &entry.source.path == path)?
+                    .source
+                    .document_revision
+            }
+        }
     }
 
     fn normalize_selection(&mut self) {
@@ -513,7 +638,12 @@ impl Desktop {
         cx.notify();
     }
 
-    fn show_migration(&mut self, first_run: bool, group: Option<String>) {
+    fn show_migration(
+        &mut self,
+        first_run: bool,
+        group: Option<String>,
+        batch: Option<Box<Migration>>,
+    ) {
         let (entries, checked) = if let Some(name) = &group {
             let entries: Vec<_> = self
                 .snapshot
@@ -521,10 +651,11 @@ impl Desktop {
                 .iter()
                 .find(|group| &group.name == name)
                 .map(|group| {
+                    let mut included = BTreeSet::new();
                     group
                         .entries
                         .iter()
-                        .filter(|entry| entry.adoptable())
+                        .filter(|entry| entry.adoptable() && included.insert(&entry.source.path))
                         .cloned()
                         .collect()
                 })
@@ -549,7 +680,23 @@ impl Desktop {
             choice: Choice::KeepVersions,
             first_run,
             group,
+            batch,
         });
+    }
+
+    fn review_pending(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.may_leave(cx) {
+            return;
+        }
+        self.work(
+            window,
+            cx,
+            |library| library.snapshot(),
+            |this, snapshot, _, _| {
+                this.receive_snapshot(snapshot);
+                this.show_migration(this.snapshot.first_run, None, None);
+            },
+        );
     }
 
     fn run_migration(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -646,6 +793,53 @@ impl Desktop {
         );
     }
 
+    fn plan_delete(&mut self, target: DeleteTarget, window: &Window, cx: &mut Context<Self>) {
+        self.work(
+            window,
+            cx,
+            move |library| library.plan_delete(target),
+            |this, plan, _, _| {
+                this.panel = Panel::Delete(plan);
+            },
+        );
+    }
+
+    fn apply_delete(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Panel::Delete(plan) = &self.panel else {
+            return;
+        };
+        let plan = plan.clone();
+        self.work(
+            window,
+            cx,
+            move |library| Ok((library.apply_delete(plan)?, library.snapshot()?)),
+            |this, (report, snapshot), window, cx| {
+                let removed = report.notes.is_empty();
+                let pending_cleanup = !report.pending_cleanup.is_empty();
+                this.accept_report(report, snapshot, window, cx, |count| {
+                    if removed && pending_cleanup {
+                        Text::new(
+                            "Skill removed. Permanent deletion is awaiting cleanup.",
+                            "技能已移除。暂存文件清理后将完成永久删除。",
+                        )
+                    } else if removed {
+                        Text::new("Skill deleted.", "技能已删除。")
+                    } else if count == 0 {
+                        Text::new("Could not delete the skill.", "无法删除技能。")
+                    } else {
+                        Text::new(
+                            format!(
+                                "Removed {}. The library version was kept.",
+                                Language::English.count(count, "managed link", "managed links", "")
+                            ),
+                            format!("已移除 {count} 个托管链接。资料库版本已保留。"),
+                        )
+                    }
+                });
+            },
+        );
+    }
+
     fn accept_report(
         &mut self,
         report: Report,
@@ -667,15 +861,16 @@ impl Desktop {
             self.selection = Some(Selection::Library(id));
         }
         self.report = report;
-        self.panel = if self.report.notes.is_empty() {
-            Panel::Detail
-        } else {
+        let has_notices = self.report.has_notices();
+        self.panel = if has_notices {
             Panel::Issues
+        } else {
+            Panel::Detail
         };
         if matches!(self.panel, Panel::Detail) {
             self.load_selected(window, cx);
         }
-        self.notice = Some((notice(self.report.changed), !self.report.notes.is_empty()));
+        self.notice = Some((notice(self.report.changed), has_notices));
     }
 
     fn choose_folder(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -772,7 +967,10 @@ impl Desktop {
             },
             |this, snapshot, _, _| {
                 this.receive_snapshot(snapshot);
-                this.notice = Some((Text::new("Restored to its original location. The library version is still available.", "已恢复到原位置。资料库中的版本仍可使用。"), false));
+                this.notice = Some((
+                    Text::new("Restored to its original location.", "已恢复到原位置。"),
+                    false,
+                ));
             },
         );
     }

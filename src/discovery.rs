@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Result, bail};
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 
-use crate::package::{SKILL_FILE, read_metadata, valid_name};
+use crate::package::{SKILL_FILE, parse_metadata, read_document, valid_name};
 
 #[derive(Clone, Debug)]
 pub struct Environment {
@@ -96,6 +96,7 @@ pub struct Installation {
     pub shape: Shape,
     pub readers: Vec<String>,
     pub warning: Option<Text>,
+    pub document_revision: Option<blake3::Hash>,
 }
 
 impl Installation {
@@ -550,6 +551,7 @@ impl Walk<'_> {
                             shape,
                             description: String::new(),
                             warning: Some(warning),
+                            document_revision: None,
                         });
                     }
                 }
@@ -592,17 +594,17 @@ impl Walk<'_> {
         let safe_document = document.canonicalize().ok().filter(|actual| {
             actual.is_file() && (shape == Shape::File || actual.starts_with(&target))
         });
-        let (name, description, warning) = match safe_document {
-            Some(document) => self.metadata(&document, fallback),
-            None => (
-                fallback.to_owned(),
-                String::new(),
-                Some(Text::new(
+        let text = safe_document
+            .ok_or_else(|| {
+                Text::new(
                     "The skill document is outside its skill folder or cannot be read",
                     "技能文档不在技能目录内，或无法读取",
-                )),
-            ),
-        };
+                )
+                .into()
+            })
+            .and_then(|document| read_document(&document));
+        let document_revision = text.as_ref().ok().map(|text| blake3::hash(text.as_bytes()));
+        let (name, description, warning) = self.metadata(text, fallback);
         self.result.installations.push(Installation {
             name,
             description,
@@ -613,11 +615,12 @@ impl Walk<'_> {
             shape,
             readers,
             warning,
+            document_revision,
         });
     }
 
-    fn metadata(&self, path: &Path, fallback: &str) -> (String, String, Option<Text>) {
-        match read_metadata(path) {
+    fn metadata(&self, text: Result<String>, fallback: &str) -> (String, String, Option<Text>) {
+        match text.and_then(|text| parse_metadata(&text)) {
             Ok(metadata) if valid_name(&metadata.name) => {
                 let warning = (metadata.name != fallback).then(|| {
                     Text::new(

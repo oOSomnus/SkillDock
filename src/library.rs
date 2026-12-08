@@ -18,9 +18,11 @@ use crate::{
     package::{self, SKILL_FILE},
 };
 
+mod deletion;
 mod links;
 mod migration;
 
+pub use deletion::{DeleteLocation, DeletePlan, DeleteTarget};
 pub use links::{LinkChange, LinkPlan};
 
 const SCHEMA: &str = "
@@ -34,6 +36,9 @@ const SCHEMA: &str = "
         id TEXT PRIMARY KEY, path BLOB NOT NULL, root BLOB NOT NULL, variant TEXT NOT NULL REFERENCES variants (id),
         file BOOLEAN NOT NULL, restored BOOLEAN NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS deleted_variants (
+        id TEXT PRIMARY KEY NOT NULL REFERENCES variants (id)
+    );
 ";
 
 #[derive(Clone, Debug)]
@@ -44,6 +49,7 @@ pub struct Variant {
     pub origin: PathBuf,
     pub description: String,
     pub digest: Option<blake3::Hash>,
+    pub document_revision: Option<blake3::Hash>,
 }
 
 impl Variant {
@@ -61,6 +67,7 @@ pub struct Entry {
     pub digest: Option<blake3::Hash>,
     pub owned_by: Option<String>,
     pub issue: Option<Text>,
+    pub deletion_issue: Option<Text>,
     stamp: Option<String>,
     deployed_shape: Option<Shape>,
 }
@@ -68,6 +75,14 @@ pub struct Entry {
 impl Entry {
     pub fn adoptable(&self) -> bool {
         self.owned_by.is_none() && self.digest.is_some() && package::valid_name(&self.source.name)
+    }
+
+    pub fn deletable(&self) -> bool {
+        self.owned_by.is_none()
+            && self.stamp.is_some()
+            && self.deletion_issue.is_none()
+            && (self.source.link.is_some()
+                || self.source.target.as_ref() == Some(&self.source.path))
     }
 }
 
@@ -139,8 +154,19 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn pending_migration_count(&self) -> usize {
+        self.groups
+            .iter()
+            .flat_map(|group| &group.entries)
+            .filter(|entry| entry.adoptable())
+            .map(|entry| &entry.source.path)
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
     pub fn suggested_migrations(&self) -> Vec<Entry> {
         let mut result = Vec::new();
+        let mut included = BTreeSet::new();
         for group in self.groups.iter().filter(|group| !group.conflict()) {
             let known_targets: BTreeSet<_> = group
                 .entries
@@ -170,6 +196,7 @@ impl Snapshot {
                                     .as_deref()
                                     .is_some_and(|target| known_targets.contains(target)))
                     })
+                    .filter(|entry| included.insert(&entry.source.path))
                     .cloned(),
             );
         }
@@ -221,9 +248,14 @@ impl Document {
 pub struct Report {
     pub changed: usize,
     pub notes: Vec<Diagnostic>,
+    pub pending_cleanup: Vec<Diagnostic>,
 }
 
 impl Report {
+    pub fn has_notices(&self) -> bool {
+        !self.notes.is_empty() || !self.pending_cleanup.is_empty()
+    }
+
     fn attempt(&mut self, path: PathBuf, job: impl FnOnce() -> Result<()>) {
         match job() {
             Ok(()) => self.changed += 1,
@@ -462,6 +494,7 @@ impl Library {
             .map(|deployment| (deployment.path.as_path(), deployment))
             .collect();
         let mut digests = BTreeMap::new();
+        let mut deletion_issues = BTreeMap::new();
         for source in &scan.installations {
             let stamp = identity(&source.path).unwrap_or_default();
             let deployment = deployed.get(source.path.as_path()).filter(|deployment| {
@@ -488,6 +521,25 @@ impl Library {
                     }
                 }
             });
+            let deletion_issue = if owned_by.is_none()
+                && stamp.is_some()
+                && source.link.is_none()
+                && source.target.as_ref() == Some(&source.path)
+                && digest.is_none()
+            {
+                // A successful package digest already validates the files in a direct source.
+                // Deletion can also accept packages with broken or outward links.
+                deletion_issues
+                    .entry(&source.path)
+                    .or_insert_with(|| {
+                        package::deletion_revision(&source.path, source.shape)
+                            .err()
+                            .map(|error| Text::from_error(&error))
+                    })
+                    .clone()
+            } else {
+                None
+            };
             let name = owned_by
                 .as_deref()
                 .and_then(|id| named.get(id))
@@ -504,6 +556,7 @@ impl Library {
                     digest,
                     owned_by,
                     issue,
+                    deletion_issue,
                     stamp,
                     deployed_shape: deployment.map(|deployment| deployment.shape),
                 });
@@ -532,9 +585,10 @@ impl Library {
     }
 
     fn variants(&self) -> Result<Vec<Variant>> {
-        let mut query = self
-            .db
-            .prepare("SELECT id, name, origin FROM variants ORDER BY rowid")?;
+        let mut query = self.db.prepare(
+            "SELECT id, name, origin FROM variants
+                      WHERE id NOT IN (SELECT id FROM deleted_variants) ORDER BY rowid",
+        )?;
         let variants = query
             .query_map([], |row| {
                 let id: String = row.get(0)?;
@@ -552,11 +606,14 @@ impl Library {
     fn variant(&self, id: String, name: String, origin: PathBuf) -> Variant {
         let pack = self.environment.data.join("skills").join(&id).join(&name);
         let document = pack.join(SKILL_FILE);
-        let description = document
+        let contents = document
             .canonicalize()
             .ok()
             .filter(|actual| actual.starts_with(&pack))
-            .and_then(|actual| package::read_metadata(&actual).ok())
+            .and_then(|actual| read(&actual).ok());
+        let document_revision = contents.as_ref().map(|document| document.revision);
+        let description = contents
+            .and_then(|document| package::parse_metadata(&document.text).ok())
             .map(|metadata| metadata.description)
             .unwrap_or_default();
         Variant {
@@ -566,6 +623,7 @@ impl Library {
             document,
             description,
             digest: package::revision(&pack, Shape::Directory).ok(),
+            document_revision,
         }
     }
 
@@ -573,7 +631,8 @@ impl Library {
         let row = self
             .db
             .query_row(
-                "SELECT name, origin FROM variants WHERE id = ?",
+                "SELECT name, origin FROM variants
+                 WHERE id = ? AND id NOT IN (SELECT id FROM deleted_variants)",
                 [id],
                 |row| Ok((row.get(0)?, journal::path(row.get(1)?))),
             )

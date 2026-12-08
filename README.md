@@ -21,6 +21,8 @@ Choose System, Light, or Dark in the toolbar. SkillDock remembers the choice bet
 2. **Read or edit a skill.** Open its Markdown preview or edit the library copy of `SKILL.md`. Press `Ctrl+S` to save. Tools linked to that version read the updated copy.
 3. **Enable or disable a skill.** Open the deployment panel to change one tool or all detected targets. Disabling removes SkillDock's links and keeps the library copy. Before changing a shared directory, review the list of tools that read it. A tool may need a refresh or a new session to pick up the change.
 4. **Add directories or restore originals.** Register another user-level skills directory from the toolbar. To undo a migration, open the migration history from the tools and directories panel. If another file occupies the original path, SkillDock keeps the backup and reports the conflict.
+5. **Migrate newly discovered skills.** SkillDock scans your directories every 15 seconds while the window is open. Choose **Rescan** or press `Ctrl+R` to scan immediately. When the status bar shows **Pending migration**, open it to review and confirm your selections.
+6. **Delete a skill.** Open **Sources & versions** and choose **Delete** beside the version or installation you want to remove. Deleting a library version also removes its managed links. Migration history retains the original backups.
 
 ## Discovery and storage
 

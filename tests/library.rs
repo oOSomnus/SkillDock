@@ -8,7 +8,7 @@ use anyhow::Result;
 use skilldock::{
     discovery::Environment,
     i18n::Language,
-    library::{Appearance, Choice, Library, SkillGroup, Snapshot},
+    library::{Appearance, Choice, DeleteTarget, Library, SkillGroup, Snapshot},
 };
 
 struct Fixture {
@@ -49,6 +49,359 @@ fn group<'a>(snapshot: &'a Snapshot, name: &str) -> &'a SkillGroup {
         .iter()
         .find(|group| group.name == name)
         .unwrap()
+}
+
+#[test]
+fn later_scans_find_and_migrate_new_skills_after_first_run() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut library = fixture.open()?;
+    let shared = fixture.pack(".agents/skills", "initial", "Initial")?;
+    let initial = library.snapshot()?;
+    assert_eq!(initial.pending_migration_count(), 1);
+    assert_eq!(
+        library
+            .migrate(&initial.suggested_migrations(), Choice::KeepVersions, true)?
+            .changed,
+        1
+    );
+    assert!(shared.is_symlink());
+
+    let custom_root = fixture.home.join("custom");
+    fs::create_dir(&custom_root)?;
+    library.add_root("My Agent", &custom_root)?;
+    assert_eq!(library.snapshot()?.pending_migration_count(), 0);
+    let new = [
+        fixture.pack(".codex/skills", "from-codex", "New tool directory")?,
+        fixture.pack(".agents/skills", "from-shared", "New shared skill")?,
+        fixture.pack("custom", "from-custom", "New custom skill")?,
+    ];
+    let conflict = fixture.pack(".claude/skills", "initial", "Another version")?;
+    let snapshot = library.snapshot()?;
+    assert!(!snapshot.first_run);
+    assert_eq!(snapshot.pending_migration_count(), 4);
+    assert!(group(&snapshot, "initial").conflict());
+    let entries = snapshot.suggested_migrations();
+    assert_eq!(entries.len(), new.len());
+    assert_eq!(
+        library
+            .migrate(&entries, Choice::KeepVersions, false)?
+            .changed,
+        new.len()
+    );
+    assert!(new.iter().all(|path| path.is_symlink()));
+    assert!(!conflict.is_symlink());
+    assert_eq!(library.snapshot()?.pending_migration_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn skipping_first_run_leaves_existing_and_later_skills_eligible() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let earlier = fixture.pack(".agents/skills", "earlier", "Found during setup")?;
+    let library = fixture.open()?;
+    assert!(library.snapshot()?.first_run);
+    library.finish_first_run()?;
+    drop(library);
+
+    let later = fixture.pack(".claude/skills", "later", "Found after setup")?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    assert!(!snapshot.first_run);
+    assert_eq!(snapshot.pending_migration_count(), 2);
+    let report = library.migrate(
+        &snapshot.suggested_migrations(),
+        Choice::KeepVersions,
+        false,
+    )?;
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert!(earlier.is_symlink() && later.is_symlink());
+    Ok(())
+}
+
+#[test]
+fn deletes_one_version_and_its_links_without_losing_migration_history() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.pack(".agents/skills", "review", "Original")?;
+    let second = fixture.pack(".cursor/skills", "review", "Original")?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    assert_eq!(
+        library
+            .migrate(&snapshot.suggested_migrations(), Choice::KeepVersions, true)?
+            .changed,
+        2
+    );
+    let snapshot = library.snapshot()?;
+    let deleted = group(&snapshot, "review").variants[0].clone();
+    let external = fixture.pack(".claude/skills", "review", "External")?;
+    let snapshot = library.snapshot()?;
+    let retained = library.import(
+        group(&snapshot, "review")
+            .entries
+            .iter()
+            .find(|entry| entry.source.path == external)
+            .unwrap(),
+    )?;
+    let plan = library.plan_delete(DeleteTarget::Variant(deleted.id.clone()))?;
+    assert_eq!(plan.links.len(), 2);
+    let report = library.apply_delete(plan)?;
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(report.changed, 3);
+    assert!(fs::symlink_metadata(&original).is_err());
+    assert!(fs::symlink_metadata(&second).is_err());
+    assert!(!deleted.document.exists());
+    assert!(retained.document.is_file());
+    assert!(external.join("SKILL.md").is_file());
+    assert!(library.read_variant(&deleted.id).is_err());
+
+    drop(library);
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    assert_eq!(group(&snapshot, "review").variants.len(), 1);
+    assert_eq!(snapshot.history.len(), 2);
+    let record = snapshot
+        .history
+        .iter()
+        .find(|record| record.path == original)
+        .unwrap();
+    library.restore(&record.id)?;
+    assert!(!original.is_symlink());
+    assert_eq!(
+        fs::read_to_string(original.join("SKILL.md"))?,
+        description("review", "Original")
+    );
+    Ok(())
+}
+
+#[test]
+fn deletes_only_the_selected_external_entry() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let pack = fixture.pack(".agents/skills", "review", "Review")?;
+    let pi = fixture.home.join(".pi/agent/skills");
+    fs::create_dir_all(&pi)?;
+    let file = pi.join("loose.md");
+    fs::write(&file, description("loose", "Loose"))?;
+    let link = pi.join("review");
+    symlink(&pack, &link)?;
+    symlink(&file, pack.join("external-support.md"))?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let entry = group(&snapshot, "review")
+        .entries
+        .iter()
+        .find(|entry| entry.source.path == pack)
+        .unwrap();
+    assert!(!entry.adoptable() && entry.deletable());
+    assert!(
+        library
+            .plan_delete(DeleteTarget::Source(pack.clone()))
+            .is_err()
+    );
+
+    let plan = library.plan_delete(DeleteTarget::Source(link.clone()))?;
+    assert!(plan.is_link());
+    assert!(library.apply_delete(plan)?.notes.is_empty());
+    assert!(fs::symlink_metadata(&link).is_err());
+    assert!(pack.join("SKILL.md").is_file());
+    assert!(file.is_file());
+
+    for path in [&pack, &file] {
+        let plan = library.plan_delete(DeleteTarget::Source(path.to_owned()))?;
+        assert!(!plan.is_link());
+        let report = library.apply_delete(plan)?;
+        assert!(!report.has_notices(), "{report:?}");
+        assert_eq!(report.changed, 1);
+        assert!(!path.exists());
+    }
+    assert!(pi.is_dir());
+    Ok(())
+}
+
+#[test]
+fn source_delete_preview_includes_all_readers_of_an_overlapping_path() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let path = fixture.pack(".agents/skills/team/skills", "review", "Review")?;
+    let mut environment = Environment::under(fixture.home.clone(), None);
+    environment.claude = fixture.home.join(".agents/skills/team");
+    let library = Library::open(environment)?;
+    let snapshot = library.snapshot()?;
+    let entries = &group(&snapshot, "review").entries;
+    assert_eq!(entries.len(), 2);
+    let mut expected: Vec<_> = entries
+        .iter()
+        .flat_map(|entry| entry.source.readers.iter().cloned())
+        .collect();
+    expected.sort();
+    expected.dedup();
+    assert!(expected.iter().any(|reader| reader == "Claude Code"));
+    assert!(expected.iter().any(|reader| reader == "Codex"));
+    let mut readers = library
+        .plan_delete(DeleteTarget::Source(path))?
+        .location
+        .readers;
+    readers.sort();
+    assert_eq!(readers, expected);
+    Ok(())
+}
+
+#[test]
+fn fifo_blocks_source_deletion_without_hiding_its_document_revision() -> Result<()> {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+
+    let fixture = Fixture::new()?;
+    let path = fixture.pack(".agents/skills", "review", "Original")?;
+    mkfifoat(CWD, path.join("pipe"), Mode::RUSR | Mode::WUSR)?;
+    let library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let entry = &group(&snapshot, "review").entries[0];
+    assert!(!entry.deletable());
+    let message = entry
+        .deletion_issue
+        .as_ref()
+        .unwrap()
+        .get(Language::English);
+    assert!(message.contains("Unsupported file type") && message.contains("pipe"));
+    assert!(
+        library
+            .plan_delete(DeleteTarget::Source(path.clone()))
+            .is_err()
+    );
+    let original = library.read_entry(entry)?.revision;
+    assert_eq!(entry.source.document_revision, Some(original));
+
+    fs::write(path.join("SKILL.md"), description("review", "Edited"))?;
+    let snapshot = library.snapshot()?;
+    let entry = &group(&snapshot, "review").entries[0];
+    assert_eq!(entry.digest, None);
+    let edited = library.read_entry(entry)?.revision;
+    assert_ne!(edited, original);
+    assert_eq!(entry.source.document_revision, Some(edited));
+    Ok(())
+}
+
+#[test]
+fn committed_deletion_reports_pending_staging_until_recovery() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.pack(".agents/skills", "review", "Review")?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let variant = library.import(&group(&snapshot, "review").entries[0])?;
+    let plan = library.plan_delete(DeleteTarget::Variant(variant.id.clone()))?;
+    let db = rusqlite::Connection::open(library.data_dir().join("library.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_cleanup BEFORE INSERT ON staging_cleanup
+         BEGIN SELECT RAISE(ABORT, 'test cleanup interruption'); END;",
+    )?;
+
+    let report = library.apply_delete(plan)?;
+    assert_eq!(report.changed, 1);
+    assert!(report.notes.is_empty());
+    assert_eq!(report.pending_cleanup.len(), 1);
+    let staging = &report.pending_cleanup[0].path;
+    assert!(staging.join("review/SKILL.md").is_file());
+    assert!(!variant.document.exists());
+    assert!(library.read_variant(&variant.id).is_err());
+    assert!(!library.snapshot()?.scan.diagnostics.is_empty());
+
+    db.execute_batch("DROP TRIGGER interrupt_cleanup")?;
+    let snapshot = library.snapshot()?;
+    assert!(snapshot.scan.diagnostics.is_empty());
+    assert!(group(&snapshot, "review").variants.is_empty());
+    assert!(!staging.exists());
+    Ok(())
+}
+
+#[test]
+fn deletion_rechecks_contents_links_and_path_identity() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let path = fixture.pack(".agents/skills", "review", "Initial")?;
+    let mut library = fixture.open()?;
+    let target = DeleteTarget::Source(path.clone());
+    let plan = library.plan_delete(target.clone())?;
+    fs::write(path.join("SKILL.md"), description("review", "Edited"))?;
+    assert!(library.apply_delete(plan).is_err());
+    let plan = library.plan_delete(target.clone())?;
+    let moved = path.with_file_name(".moved");
+    fs::rename(&path, &moved)?;
+    fixture.pack(".agents/skills", "review", "Edited")?;
+    assert!(library.apply_delete(plan).is_err());
+    assert!(moved.join("SKILL.md").is_file());
+
+    let entries = library.snapshot()?.suggested_migrations();
+    assert_eq!(
+        library
+            .migrate(&entries, Choice::KeepVersions, true)?
+            .changed,
+        1
+    );
+    let snapshot = library.snapshot()?;
+    let variant = &group(&snapshot, "review").variants[0];
+    let target = DeleteTarget::Variant(variant.id.clone());
+    let plan = library.plan_delete(target.clone())?;
+    let alias = fixture.home.join(".cursor/skills/review");
+    fs::create_dir_all(alias.parent().unwrap())?;
+    let intermediate = fixture.home.join("intermediate");
+    symlink(&path, &intermediate)?;
+    symlink(&intermediate, &alias)?;
+    assert!(library.apply_delete(plan).is_err());
+    assert!(path.is_symlink());
+    assert!(variant.document.is_file());
+
+    fs::remove_file(&alias)?;
+    let plan = library.plan_delete(target.clone())?;
+    fs::remove_file(&path)?;
+    fixture.pack(".agents/skills", "review", "Replacement")?;
+    assert!(library.apply_delete(plan).is_err());
+    let fresh = library.plan_delete(target)?;
+    assert!(fresh.links.is_empty());
+    assert!(library.apply_delete(fresh)?.notes.is_empty());
+    assert_eq!(
+        fs::read_to_string(path.join("SKILL.md"))?,
+        description("review", "Replacement")
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_link_cleanup_preserves_the_version_and_can_be_retried() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let first = fixture.pack(".agents/skills", "review", "Review")?;
+    let second = fixture.pack(".cursor/skills", "review", "Review")?;
+    let mut library = fixture.open()?;
+    let entries = library.snapshot()?.suggested_migrations();
+    assert_eq!(
+        library
+            .migrate(&entries, Choice::KeepVersions, true)?
+            .changed,
+        2
+    );
+    let snapshot = library.snapshot()?;
+    let variant = &group(&snapshot, "review").variants[0];
+    let target = DeleteTarget::Variant(variant.id.clone());
+    let db = rusqlite::Connection::open(library.data_dir().join("library.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER reject_cursor_delete BEFORE DELETE ON deployments
+        WHEN CAST(OLD.path AS TEXT) LIKE '%/.cursor/skills/review'
+        BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+    )?;
+
+    let plan = library.plan_delete(target.clone())?;
+    let report = library.apply_delete(plan)?;
+    assert_eq!(report.changed, 1);
+    assert!(report.notes.iter().any(|note| note.path == second));
+    assert!(!first.is_symlink());
+    assert!(second.is_symlink());
+    assert!(variant.document.is_file());
+    assert!(library.read_variant(&variant.id).is_ok());
+
+    db.execute_batch("DROP TRIGGER reject_cursor_delete;")?;
+    let plan = library.plan_delete(target)?;
+    assert_eq!(plan.links.len(), 1);
+    let report = library.apply_delete(plan)?;
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert!(!second.is_symlink());
+    assert!(!variant.document.exists());
+    Ok(())
 }
 
 #[test]

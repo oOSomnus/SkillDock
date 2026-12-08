@@ -413,6 +413,15 @@ pub(crate) fn recover(db: &Connection) -> Result<Vec<(PathBuf, Text)>> {
     Ok(failures)
 }
 
+#[derive(Debug)]
+pub(crate) enum ChangeOutcome {
+    Complete,
+    CleanupPending {
+        staging: PathBuf,
+        error: anyhow::Error,
+    },
+}
+
 pub(crate) fn change(
     db: &mut Connection,
     destination: &Path,
@@ -420,7 +429,7 @@ pub(crate) fn change(
     old: Option<String>,
     prepare: impl FnOnce(&Path, &Path) -> Result<()>,
     record: impl FnOnce(&Transaction<'_>, &Path) -> Result<()>,
-) -> Result<()> {
+) -> Result<ChangeOutcome> {
     let parent = destination.parent().localized(Text::new(
         "The destination has no parent directory",
         "缺少目标父目录",
@@ -515,7 +524,11 @@ pub(crate) fn change(
     })();
     let recovery = change.clean(db, &live, &active_stage);
     match (result, recovery) {
-        (Ok(()), _) => Ok(()), // A committed operation can clean its private staging directory on the next scan.
+        (Ok(()), Ok(())) => Ok(ChangeOutcome::Complete),
+        (Ok(()), Err(error)) => Ok(ChangeOutcome::CleanupPending {
+            staging: change.staging,
+            error,
+        }),
         (Err(error), Ok(())) => Err(error),
         (Err(error), Err(recovery)) => Err(error).localized(
             Text::from_error(&recovery)
