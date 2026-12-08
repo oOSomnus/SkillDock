@@ -10,10 +10,11 @@ use crate::i18n::{LocalizedContext, LocalizedText as Text};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
@@ -374,10 +375,14 @@ pub enum Appearance {
     /// Follow the desktop appearance.
     #[default]
     System,
-    /// Always light.
+    /// OpenBridge Bright.
+    Bright,
+    /// OpenBridge Day.
     Light,
-    /// Always dark.
+    /// OpenBridge Dusk.
     Dark,
+    /// OpenBridge Night.
+    Night,
 }
 
 /// An open library.
@@ -389,7 +394,7 @@ pub struct Library {
     environment: Environment,
     /// Index database.
     db: Connection,
-    /// Kept open for the process lifetime to hold the lock.
+    /// Kept open for the lifetime of this library handle.
     _lock: File,
 }
 
@@ -399,7 +404,24 @@ impl Library {
     ///
     /// `synchronous = FULL` is required because the journal relies on a
     /// committed row surviving a crash.
-    pub fn open(mut environment: Environment) -> Result<Self> {
+    pub fn open(environment: Environment) -> Result<Self> {
+        Self::open_wait(environment, Duration::ZERO)
+    }
+
+    /// Waits for another library operation to finish up to `timeout`.
+    pub fn open_wait(environment: Environment, timeout: Duration) -> Result<Self> {
+        Self::open_inner(environment, timeout)?.localized(Text::new(
+            "The SkillDock library is busy. Try again shortly.",
+            "SkillDock 资料库正忙，请稍后重试。",
+        ))
+    }
+
+    /// Opens the library if idle. `None` means another operation holds the lock.
+    pub fn try_open(environment: Environment) -> Result<Option<Self>> {
+        Self::open_inner(environment, Duration::ZERO)
+    }
+
+    fn open_inner(mut environment: Environment, timeout: Duration) -> Result<Option<Self>> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -420,10 +442,20 @@ impl Library {
             .create(true)
             .truncate(false)
             .open(environment.data.join("lock"))?;
-        lock.try_lock().localized(Text::new(
-            "Another SkillDock window is using this library",
-            "另一个 SkillDock 实例正在使用资料库",
-        ))?;
+        let started = Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                }
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
         let db = Connection::open(environment.data.join("library.sqlite3"))?;
         db.execute_batch(
             "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;",
@@ -433,11 +465,11 @@ impl Library {
         for folder in ["skills", "backups"] {
             fs::create_dir_all(environment.data.join(folder))?;
         }
-        Ok(Self {
+        Ok(Some(Self {
             db,
             environment,
             _lock: lock,
-        })
+        }))
     }
 
     /// Returns the configured data directory.
@@ -456,8 +488,10 @@ impl Library {
             )
             .optional()?;
         Ok(match value.as_deref() {
+            Some("bright") => Appearance::Bright,
             Some("light") => Appearance::Light,
             Some("dark") => Appearance::Dark,
+            Some("night") => Appearance::Night,
             _ => Appearance::System,
         })
     }
@@ -466,8 +500,10 @@ impl Library {
     pub fn set_appearance(&self, appearance: Appearance) -> Result<()> {
         let value = match appearance {
             Appearance::System => "system",
+            Appearance::Bright => "bright",
             Appearance::Light => "light",
             Appearance::Dark => "dark",
+            Appearance::Night => "night",
         };
         self.db.execute(
             "INSERT INTO settings (name, value) VALUES ('appearance', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",

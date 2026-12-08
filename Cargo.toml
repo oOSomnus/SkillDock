@@ -7,15 +7,25 @@ description = "A native desktop library for local Agent Skills"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui", "dep:gpui-component", "dep:pulldown-cmark", "dep:pulldown-cmark-to-cmark"]
+desktop = [
+    "dep:accesskit",
+    "dep:accesskit_unix",
+    "dep:async-channel",
+    "dep:gpui",
+    "dep:gpui-component",
+    "dep:pulldown-cmark",
+    "dep:pulldown-cmark-to-cmark",
+]
 
 [[bin]]
 name = "skilldock"
 path = "src/main.rs"
-required-features = ["desktop"]
 
 [dependencies]
+accesskit = { version = "=0.25.2", optional = true }
+accesskit_unix = { version = "=0.24.1", optional = true }
 anyhow = "1"
+async-channel = { version = "2", optional = true }
 blake3 = "1"
 dirs = "6"
 gpui = { version = "=0.2.2", optional = true }

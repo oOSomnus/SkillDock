@@ -1,19 +1,55 @@
-//! SkillDock desktop entry point: window setup, assets, and platform quirks.
+//! Command dispatch and the optional GPUI window.
 
+mod cli;
+#[cfg(feature = "desktop")]
 mod desktop;
 
+use std::process::ExitCode;
+
+#[cfg(feature = "desktop")]
 use std::borrow::Cow;
 
+#[cfg(feature = "desktop")]
 use gpui::{
     App, AppContext, Application, AssetSource, Bounds, KeyBinding, SharedString, TitlebarOptions,
     WindowBounds, WindowOptions, px, size,
 };
-use gpui_component::{IconName, IconNamed, Root};
+#[cfg(feature = "desktop")]
+use gpui_component::{
+    IconName, IconNamed, Root,
+    input::{MoveToEnd, MoveToStart, SelectToEnd, SelectToStart},
+};
+
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    let result = match args.next() {
+        Some(command) => cli::run(&command, args),
+        None => launch(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let message = skilldock::i18n::LocalizedText::from_error(&error);
+            eprintln!(
+                "SkillDock: {}",
+                message.get(skilldock::i18n::Language::system())
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(feature = "desktop"))]
+fn launch() -> anyhow::Result<()> {
+    anyhow::bail!("This build provides the CLI. Use skilldock --help for commands.")
+}
 
 /// GPUI asset source. SkillDock only needs the check icon; everything else is
 /// drawn with native elements, so unknown paths resolve to nothing.
+#[cfg(feature = "desktop")]
 struct DesktopAssets;
 
+#[cfg(feature = "desktop")]
 impl AssetSource for DesktopAssets {
     /// Serves the bundled check icon at the path the component library asks
     /// for.
@@ -34,7 +70,8 @@ impl AssetSource for DesktopAssets {
 }
 
 /// Starts the application, opens the main window, and reports startup errors.
-fn main() {
+#[cfg(feature = "desktop")]
+fn launch() -> anyhow::Result<()> {
     use_wslg_xwayland();
     let app = Application::new().with_assets(DesktopAssets);
     app.run(|cx: &mut App| {
@@ -43,6 +80,10 @@ fn main() {
             KeyBinding::new("ctrl-f", desktop::Find, Some("SkillDock")),
             KeyBinding::new("ctrl-s", desktop::Save, Some("SkillDock")),
             KeyBinding::new("ctrl-r", desktop::Reload, Some("SkillDock")),
+            KeyBinding::new("ctrl-home", MoveToStart, Some("Input")),
+            KeyBinding::new("ctrl-end", MoveToEnd, Some("Input")),
+            KeyBinding::new("ctrl-shift-home", SelectToStart, Some("Input")),
+            KeyBinding::new("ctrl-shift-end", SelectToEnd, Some("Input")),
         ]);
         let bounds = Bounds::centered(None, size(px(1120.), px(760.)), cx);
         let result = cx.open_window(
@@ -83,6 +124,7 @@ fn main() {
             }
         }
     });
+    Ok(())
 }
 
 /// Re-executes under WSLg's XWayland when running inside WSL with both
@@ -91,6 +133,7 @@ fn main() {
 /// GPUI 0.2.2 needs newer Wayland protocols than the WSLg compositor exposes.
 /// The child process gets an X11-only environment; this process's shared
 /// environment is left untouched, and the call does not return on success.
+#[cfg(feature = "desktop")]
 fn use_wslg_xwayland() {
     use std::{env, fs, os::unix::process::CommandExt, process::Command};
 

@@ -9,11 +9,24 @@ Install stable Rust and the system packages below on Ubuntu 24.04. WSL2 needs WS
 ```sh
 sudo apt install build-essential pkg-config libfontconfig1-dev libfreetype-dev \
   libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
-  libvulkan1 mesa-vulkan-drivers fonts-noto-cjk
+  libvulkan1 mesa-vulkan-drivers fonts-noto-core fonts-noto-cjk
 cargo run --locked
 ```
 
-Choose System, Light, or Dark in the toolbar. SkillDock remembers the choice between launches. System mode follows the desktop appearance. Use the language button next to the appearance controls to switch between English and Simplified Chinese. SkillDock saves the choice and initially follows your system locale.
+Choose System, Bright, Day, Dusk, or Night in the toolbar. System uses Day or Dusk to match the desktop appearance. SkillDock saves the palette and interface language between launches. The language button switches between English and Simplified Chinese. See the [OpenBridge implementation and verification notes](docs/openbridge.md).
+
+## Install a skill directly
+
+Install the `skilldock` command with `cargo install --path . --locked`. Run it without arguments to open the desktop. Use `--no-default-features` with Cargo to build the command without the desktop dependencies.
+
+```sh
+skilldock install-prompt
+skilldock install -- /path/to/skill-directory
+```
+
+Paste the output of `install-prompt` into an agent session to have it prepare and install a requested skill. Pass the directory that contains `SKILL.md` and the rest of the package to `install`. The command prints the skill name and version ID separated by a tab. Installing the same package again returns its existing ID.
+
+`install` copies the package into the library without migration. Use the desktop's deployment panel to enable it for individual tools. You can leave SkillDock open during installation. The new version appears on the next automatic scan when the window is idle, or after **Rescan**. Use the same `SKILLDOCK_HOME` or `XDG_DATA_HOME` configuration for the desktop and CLI.
 
 ## Manage skills
 
@@ -23,6 +36,7 @@ Choose System, Light, or Dark in the toolbar. SkillDock remembers the choice bet
 4. **Add directories or restore originals.** Register another user-level skills directory from the toolbar. To undo a migration, open the migration history from the tools and directories panel. If another file occupies the original path, SkillDock keeps the backup and reports the conflict.
 5. **Migrate newly discovered skills.** SkillDock scans your directories every 15 seconds while the window is open. Choose **Rescan** or press `Ctrl+R` to scan immediately. When the status bar shows **Pending migration**, open it to review and confirm your selections.
 6. **Delete a skill.** Open **Sources & versions** and choose **Delete** beside the version or installation you want to remove. Deleting a library version also removes its managed links. Migration history retains the original backups.
+7. **Select multiple skills.** Choose **Select** in the sidebar, then click anywhere in a skill row or use **Space** while the row has focus. The selection count includes skills hidden by the current search.
 
 ## Discovery and storage
 
@@ -41,4 +55,4 @@ cargo test --locked
 cargo test --locked --no-default-features
 ```
 
-The second command runs the core tests without GPUI or the desktop libraries.
+The second command runs the core and CLI tests without GPUI or the desktop libraries.

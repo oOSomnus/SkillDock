@@ -109,9 +109,28 @@ impl Library {
                 "技能内容在预览之后发生变化，请刷新"
             )
         );
+        self.store_variant(
+            &source.path,
+            &target,
+            &source.name,
+            source.shape,
+            digest,
+            known,
+        )
+    }
+
+    fn store_variant(
+        &self,
+        origin: &Path,
+        target: &Path,
+        name: &str,
+        shape: Shape,
+        digest: blake3::Hash,
+        known: &mut Vec<Variant>,
+    ) -> Result<Variant> {
         if let Some(variant) = known
             .iter()
-            .find(|variant| variant.name == source.name && variant.digest == Some(digest))
+            .find(|variant| variant.name == name && variant.digest == Some(digest))
         {
             return Ok(variant.clone());
         }
@@ -121,12 +140,12 @@ impl Library {
         let staged = tempfile::Builder::new()
             .prefix(".import-")
             .tempdir_in(&skills)?;
-        let pack = staged.path().join(&source.name);
-        match source.shape {
-            Shape::Directory => package::clone_entry(&target, &pack)?,
+        let pack = staged.path().join(name);
+        match shape {
+            Shape::Directory => package::clone_entry(target, &pack)?,
             Shape::File => {
                 fs::create_dir(&pack)?;
-                package::clone_entry(&target, &pack.join(SKILL_FILE))?;
+                package::clone_entry(target, &pack.join(SKILL_FILE))?;
                 package::sync_directory(&pack)?;
             }
         }
@@ -144,7 +163,7 @@ impl Library {
             package::sync_directory(&skills)?;
             self.db.execute(
                 "INSERT INTO variants (id, name, origin) VALUES (?, ?, ?)",
-                params![id, source.name, bytes(&source.path)],
+                params![id, name, bytes(origin)],
             )?;
             Ok::<_, anyhow::Error>(())
         })();
@@ -164,7 +183,7 @@ impl Library {
             }
             return Err(error);
         }
-        let variant = self.variant(id, source.name.clone(), source.path.clone());
+        let variant = self.variant(id, name.to_owned(), origin.to_owned());
         known.push(variant.clone());
         Ok(variant)
     }
@@ -174,6 +193,67 @@ impl Library {
         let scan = self.scan()?;
         let mut known = self.variants()?;
         self.ensure_variant(selection, &scan, &mut known)
+    }
+
+    /// Installs a local skill directory, leaving its source and tool roots intact.
+    pub fn install_from_directory(&self, directory: &Path) -> Result<Variant> {
+        let source = directory.canonicalize().with_localized(|| {
+            Text::new(
+                format!("Could not open skill directory {}", directory.display()),
+                format!("无法打开技能目录 {}", directory.display()),
+            )
+        })?;
+        ensure!(
+            source.is_dir(),
+            Text::new(
+                "Expected a directory containing SKILL.md",
+                "请选择包含 SKILL.md 的目录",
+            )
+        );
+        ensure!(
+            !self.environment.data.starts_with(&source),
+            Text::new(
+                "The source directory contains the SkillDock library. Choose the skill package directory.",
+                "所选目录包含 SkillDock 资料库。请选择具体的技能目录。",
+            )
+        );
+        let document = source.join(SKILL_FILE).canonicalize().with_localized(|| {
+            Text::new(
+                format!("Missing or unreadable SKILL.md in {}", source.display()),
+                format!("{} 中的 SKILL.md 不存在或无法读取", source.display()),
+            )
+        })?;
+        ensure!(
+            document.starts_with(&source),
+            Text::new(
+                "SKILL.md must be inside the skill folder",
+                "SKILL.md 必须位于技能目录内",
+            )
+        );
+        let digest = package::revision(&source, Shape::Directory)?;
+        let name = package::parse_metadata(&package::read_document(&document)?)?.name;
+        ensure!(
+            package::valid_name(&name),
+            Text::new(
+                "Invalid skill name in SKILL.md. Use lowercase letters, digits and single interior hyphens.",
+                "SKILL.md 中的技能名称无效。请使用小写字母、数字和单个内部连字符。",
+            )
+        );
+        ensure!(
+            package::revision(&source, Shape::Directory)? == digest,
+            Text::new(
+                "The skill changed while it was being read. Try again.",
+                "读取期间技能内容发生变化，请重试。",
+            )
+        );
+        self.store_variant(
+            &source,
+            &source,
+            &name,
+            Shape::Directory,
+            digest,
+            &mut self.variants()?,
+        )
     }
 
     /// Migrates the selected installations, using each source's own package.
