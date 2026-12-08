@@ -5,6 +5,7 @@ use std::{
     fs,
     io::ErrorKind,
     os::unix::fs::symlink,
+    path::Path,
 };
 
 use anyhow::{Result, ensure};
@@ -151,6 +152,7 @@ impl Library {
 
         // Snapshot every selected source before changing a path that another source might link to.
         let mut prepared = Vec::new();
+        let mut failed_aliases = Vec::new();
         for selection in selections {
             match self.ensure_variant(selection, &scan, &mut known) {
                 Ok(original) => {
@@ -165,19 +167,40 @@ impl Library {
                     }
                     prepared.push((selection, original));
                 }
-                Err(error) => report.notes.push(Diagnostic {
-                    path: selection.source.path.clone(),
-                    message: Text::from_error(&error),
-                }),
+                Err(error) => {
+                    if selection.source.link.is_some() {
+                        failed_aliases.push(selection.source.path.as_path());
+                    }
+                    report.notes.push(Diagnostic {
+                        path: selection.source.path.clone(),
+                        message: Text::from_error(&error),
+                    });
+                }
             }
         }
         let order = migration_order(prepared.iter().map(|(entry, _)| *entry).collect());
         let mut prepared: Vec<_> = prepared.into_iter().enumerate().collect();
         prepared.sort_by_key(|(index, _)| order[*index]);
         for (_, (entry, original)) in prepared {
-            report.attempt(entry.source.path.clone(), || {
-                self.adopt(entry, selected.as_ref().unwrap_or(&original), &scan)
-            });
+            let variant = selected.as_ref().unwrap_or(&original);
+            let dependent = (variant.digest != original.digest)
+                .then(|| {
+                    failed_aliases
+                        .iter()
+                        .find(|alias| link_crosses(alias, &entry.source.path))
+                })
+                .flatten();
+            let result = match dependent {
+                Some(alias) => Err(Text::new(
+                    format!("Changing this skill would change the version used by the unmigrated link at {}", alias.display()),
+                    format!("变更此技能会改变未迁移链接 {} 使用的版本", alias.display()),
+                ).into()),
+                None => self.adopt(entry, variant, &scan),
+            };
+            if result.is_err() && entry.source.link.is_some() {
+                failed_aliases.push(entry.source.path.as_path());
+            }
+            report.attempt(entry.source.path.clone(), || result);
         }
         if finish_first_run {
             self.finish_first_run()?;
@@ -234,7 +257,7 @@ impl Library {
             &source.path,
             false,
             entry.stamp.clone(),
-            |staged| Ok(symlink(target, staged)?),
+            |staged, _| Ok(symlink(target, staged)?),
             |tx, staged_old| {
                 if source.link.is_none() {
                     ensure!(
@@ -270,7 +293,19 @@ impl Library {
                             .is_ok_and(|digest| Some(digest) == entry.digest),
                     };
                 if intact {
-                    return Err(error);
+                    let backup_path = backup.path().to_owned();
+                    return match backup.close() {
+                        Ok(()) => Err(error),
+                        Err(cleanup) => Err(error).with_localized(|| {
+                            Text::new(
+                                format!(
+                                    "Could not remove the backup at {}: {cleanup}",
+                                    backup_path.display()
+                                ),
+                                format!("无法移除备份 {}：{cleanup}", backup_path.display()),
+                            )
+                        }),
+                    };
                 }
                 let backup_path = backup.keep();
                 Err(error).with_localized(|| {
@@ -295,33 +330,12 @@ impl Library {
                 "This migration record is missing",
                 "迁移记录不存在",
             ))?;
-        // Restore an alias only if its original destination still resolves. Its original directory
-        // can be restored first when the two entries were migrated together.
         let backup = self.environment.data.join("backups").join(&entry.id);
         let named_backup = backup.join(entry.path.file_name().expect("skill has a basename"));
         let backup = match fs::symlink_metadata(&named_backup) {
             Err(error) if error.kind() == ErrorKind::NotFound => backup.join("entry"),
             _ => named_backup,
         };
-        if let Ok(link) = fs::read_link(&backup) {
-            let parent = entry.path.parent().localized(Text::new(
-                "The original path has no parent directory",
-                "缺少原目录",
-            ))?;
-            ensure!(
-                parent.join(&link).exists(),
-                Text::new(
-                    "Restore the original link target first",
-                    "原链接的目标仍不可用，请先恢复原目标"
-                )
-            );
-            package::resolve_link(parent, &link, |part| part != entry.path).localized(
-                Text::new(
-                    "Could not restore a link that would resolve through itself",
-                    "无法恢复指向自身的链接",
-                ),
-            )?;
-        }
         let scan = self.scan()?;
         ensure!(
             scan.roots
@@ -350,7 +364,13 @@ impl Library {
             &entry.path,
             true,
             stamp,
-            |staged| package::clone_entry(&backup, staged),
+            |staged, parent| {
+                package::clone_entry(&backup, staged)?;
+                if let Ok(link) = fs::read_link(staged) {
+                    validate_restore_link(parent, &entry.path, &link)?;
+                }
+                Ok(())
+            },
             |tx, _| {
                 tx.execute(
                     "DELETE FROM deployments WHERE path = ?",
@@ -361,6 +381,51 @@ impl Library {
             },
         )
     }
+}
+
+fn validate_restore_link(parent: &Path, destination: &Path, link: &Path) -> Result<()> {
+    // Resolve logical components from the opened directory. A leading ".." should
+    // traverse its real parent, not the parent of its /proc/self/fd handle.
+    let actual_parent = fs::read_link(parent)?;
+    ensure!(
+        destination.parent() == Some(actual_parent.as_path()),
+        Text::new("The destination directory moved", "目标目录已移动")
+    );
+    let mut crosses_destination = false;
+    let resolved = package::resolve_link(&actual_parent, link, |part| {
+        crosses_destination = part == destination;
+        !crosses_destination
+    });
+    ensure!(
+        !crosses_destination,
+        Text::new(
+            "Could not restore a link that would resolve through itself",
+            "无法恢复指向自身的链接"
+        )
+    );
+    resolved
+        .and_then(|_| fs::metadata(parent.join(link)))
+        .localized(Text::new(
+            "Restore the original link target first",
+            "原链接的目标仍不可用，请先恢复原目标",
+        ))?;
+    Ok(())
+}
+
+fn link_crosses(alias: &Path, referent: &Path) -> bool {
+    let Some(parent) = alias.parent() else {
+        return false;
+    };
+    let Ok(target) = fs::read_link(alias) else {
+        return false;
+    };
+    let mut crosses = false;
+    package::resolve_link(parent, &target, |part| {
+        crosses |= part == referent;
+        true
+    })
+    .is_ok()
+        && crosses
 }
 
 fn migration_order(entries: Vec<&Entry>) -> Vec<usize> {

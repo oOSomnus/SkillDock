@@ -11,9 +11,13 @@ pub enum Language {
 
 impl Language {
     pub fn system() -> Self {
+        Self::system_locale(|key| env::var(key).ok())
+    }
+
+    fn system_locale(mut get: impl FnMut(&str) -> Option<String>) -> Self {
         ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"]
             .into_iter()
-            .filter_map(|key| env::var(key).ok())
+            .filter_map(&mut get)
             .find_map(|value| Self::supported_locale(&value))
             .unwrap_or_default()
     }
@@ -26,7 +30,12 @@ impl Language {
         locale.split(':').find_map(|entry| {
             match entry.trim().split(['-', '_', '.', '@']).next()? {
                 code if code.eq_ignore_ascii_case("zh") => Some(Self::Chinese),
-                code if code.eq_ignore_ascii_case("en") => Some(Self::English),
+                code if ["en", "C", "POSIX"]
+                    .iter()
+                    .any(|tag| code.eq_ignore_ascii_case(tag)) =>
+                {
+                    Some(Self::English)
+                }
                 _ => None,
             }
         })
@@ -170,6 +179,21 @@ mod tests {
         assert_eq!(Language::from_locale("fr_FR.UTF-8"), Language::English);
         assert_eq!(Language::from_locale("fr:zh_CN:en"), Language::Chinese);
         assert_eq!(Language::from_locale("fr:en:zh_CN"), Language::English);
+    }
+
+    #[test]
+    fn explicit_posix_locales_override_lang() {
+        let language = |lc_all: &str| {
+            Language::system_locale(|key| match key {
+                "LC_ALL" => Some(lc_all.into()),
+                "LANG" => Some("zh_CN.UTF-8".into()),
+                _ => None,
+            })
+        };
+        for locale in ["C", "C.UTF-8", "POSIX"] {
+            assert_eq!(language(locale), Language::English);
+        }
+        assert_eq!(language(""), Language::Chinese);
     }
 
     #[test]

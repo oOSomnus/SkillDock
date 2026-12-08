@@ -680,7 +680,7 @@ impl Library {
             &actual,
             false,
             stamp,
-            |staged| {
+            |staged, _| {
                 let mut output = File::options().write(true).create_new(true).open(staged)?;
                 output.set_permissions(fs::Permissions::from_mode(permission_bits))?;
                 output.write_all(text.as_bytes())?;

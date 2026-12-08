@@ -98,6 +98,78 @@ fn migrates_aliases_before_redirecting_their_referents() -> Result<()> {
 }
 
 #[test]
+fn failed_alias_preserves_its_referent_and_independent_entries_migrate() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.pack(".agents/skills", "review", "Original")?;
+    let alternate = fixture.pack(".claude/skills", "review", "Alternate")?;
+    let independent = fixture.pack(".cursor/skills", "review", "Independent")?;
+    let alias_dir = fixture.home.join(".pi/agent/skills");
+    fs::create_dir_all(&alias_dir)?;
+    let alias = alias_dir.join("review");
+    symlink(&original, &alias)?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let entries = &group(&snapshot, "review").entries;
+    let variant = library.import(entries.iter().find(|e| e.source.path == alternate).unwrap())?;
+    let db = rusqlite::Connection::open(library.data_dir().join("library.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER reject_alias BEFORE INSERT ON migrations
+         WHEN CAST(NEW.path AS TEXT) LIKE '%/.pi/agent/skills/review'
+         BEGIN SELECT RAISE(ABORT, 'test alias failure'); END;",
+    )?;
+    let selected: Vec<_> = entries
+        .iter()
+        .filter(|e| e.source.path != alternate)
+        .cloned()
+        .collect();
+    let report = library.migrate(&selected, Choice::UseVariant(variant.id), false)?;
+    assert_eq!(report.changed, 1, "{:?}", report.notes);
+    assert!(!original.is_symlink());
+    assert!(fs::read_to_string(alias.join("SKILL.md"))?.contains("Original"));
+    assert!(fs::read_to_string(independent.join("SKILL.md"))?.contains("Alternate"));
+    assert!(report.notes.iter().any(|note| note.path == original));
+    Ok(())
+}
+
+#[test]
+fn restores_backup_after_an_interrupted_commit_and_removed_skills_root() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.pack(".claude/skills", "review", "Original")?;
+    let mut library = fixture.open()?;
+    let db = rusqlite::Connection::open(library.data_dir().join("library.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON journal
+         BEGIN SELECT RAISE(ABORT, 'test cleanup interruption'); END;",
+    )?;
+    let entries = library.snapshot()?.suggested_migrations();
+    assert_eq!(
+        library
+            .migrate(&entries, Choice::KeepVersions, false)?
+            .changed,
+        1
+    );
+    let record = library.snapshot()?.history.pop().unwrap();
+    let skills = original.parent().unwrap();
+    fs::remove_dir_all(skills)?;
+    db.execute_batch("DROP TRIGGER interrupt_cleanup")?;
+    drop(library);
+
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    assert!(
+        snapshot.scan.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.scan.diagnostics
+    );
+    library.restore(&record.id)?;
+    assert_eq!(
+        fs::read_to_string(original.join("SKILL.md"))?,
+        description("review", "Original")
+    );
+    Ok(())
+}
+
+#[test]
 fn migration_and_restore_preserve_local_links_and_recreate_the_root() -> Result<()> {
     let fixture = Fixture::new()?;
     let original = fixture.pack(".claude/skills", "review", "Original")?;
@@ -172,6 +244,39 @@ fn apply_rechecks_for_an_external_copy_without_creating_the_missing_root() -> Re
     );
     assert!(!fixture.home.join(".pi").exists());
     assert!(external.is_dir());
+    Ok(())
+}
+
+#[test]
+fn preview_skips_a_blocked_pi_root_and_checks_all_shared_readers() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let source = fixture.pack(".zed-test", "review", "Library version")?;
+    let pi = fixture.home.join(".pi/agent");
+    fs::create_dir_all(&pi)?;
+    fs::write(pi.join("skills"), "blocked")?;
+    let mut library = fixture.open()?;
+    library.add_root("Import", source.parent().unwrap())?;
+    let snapshot = library.snapshot()?;
+    let variant = library.import(&group(&snapshot, "review").entries[0])?;
+    let snapshot = library.snapshot()?;
+    assert!(
+        snapshot
+            .scan
+            .roots
+            .iter()
+            .any(|root| root.path == pi.join("skills") && root.blocked)
+    );
+    let plan = snapshot.plan_links("review", &variant.id, &["Pi".into()], true);
+    assert_eq!(
+        plan.changes[0].path,
+        fixture.home.join(".agents/skills/review")
+    );
+
+    let external = fixture.pack(".codex/skills", "review", "External Codex copy")?;
+    let snapshot = library.snapshot()?;
+    let plan = snapshot.plan_links("review", &variant.id, &["Pi".into()], true);
+    assert!(plan.changes.is_empty());
+    assert_eq!(plan.notes[0].path, external);
     Ok(())
 }
 
@@ -275,6 +380,51 @@ fn unsuccessful_import_and_migration_clean_up_their_private_copies() -> Result<(
         fs::read_dir(library.data_dir().join("backups"))?
             .next()
             .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn reports_the_backup_path_if_cleanup_after_rollback_fails() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.pack(".agents/skills", "review", "Original")?;
+    let asset_dir = original.join("assets");
+    fs::create_dir(&asset_dir)?;
+    fs::write(asset_dir.join("rules"), "original rules")?;
+    let mut library = fixture.open()?;
+    let db = rusqlite::Connection::open(library.data_dir().join("library.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER reject_migration BEFORE INSERT ON migrations
+         BEGIN SELECT RAISE(ABORT, 'test migration failure'); END;",
+    )?;
+    fs::set_permissions(&asset_dir, fs::Permissions::from_mode(0o555))?;
+    let probe = asset_dir.join(".permission-probe");
+    if fs::write(&probe, "").is_ok() {
+        fs::remove_file(probe)?;
+        fs::set_permissions(&asset_dir, fs::Permissions::from_mode(0o755))?;
+        return Ok(()); // The runner can bypass directory permissions.
+    }
+    let attempt = (|| {
+        let entries = library.snapshot()?.suggested_migrations();
+        library.migrate(&entries, Choice::KeepVersions, false)
+    })();
+    fs::set_permissions(&asset_dir, fs::Permissions::from_mode(0o755))?;
+    let report = attempt?;
+    let backup = fs::read_dir(library.data_dir().join("backups"))?
+        .next()
+        .expect("failed cleanup retained the backup")?
+        .path();
+    let saved_assets = backup.join("review/assets");
+    fs::set_permissions(&saved_assets, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(report.changed, 0);
+    assert_eq!(report.notes.len(), 1);
+    let message = report.notes[0].message.get(Language::English);
+    assert!(message.contains("test migration failure"));
+    assert!(message.contains(backup.to_str().unwrap()));
+    assert!(!original.is_symlink());
+    assert_eq!(
+        fs::read_to_string(asset_dir.join("rules"))?,
+        "original rules"
     );
     Ok(())
 }
@@ -394,6 +544,11 @@ fn shared_source_and_pi_alias_migrate_edit_toggle_and_restore() -> Result<()> {
         .find(|record| record.path == original)
         .unwrap();
     let alias_record = history.iter().find(|record| record.path == alias).unwrap();
+    fs::remove_dir(&pi)?;
+    // The old relative link has no target yet. A rejected restore must leave the root missing.
+    fs::remove_file(&original)?;
+    assert!(library.restore(&alias_record.id).is_err());
+    assert!(!pi.exists());
     library.restore(&original_record.id)?;
     library.restore(&alias_record.id)?;
     assert!(!original.is_symlink());

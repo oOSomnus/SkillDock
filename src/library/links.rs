@@ -11,7 +11,7 @@ use anyhow::{Result, ensure};
 use rusqlite::OptionalExtension;
 
 use crate::{
-    discovery::{Diagnostic, Root, Scan, Shape},
+    discovery::{Diagnostic, Installation, Root, Scan, Shape},
     journal::{self, bytes, identity},
 };
 
@@ -34,6 +34,16 @@ impl LinkChange {
     }
     pub fn replacing(&self) -> bool {
         self.next.is_some() && self.previous.is_some()
+    }
+
+    fn readers_in(&self, root: &Root) -> Vec<String> {
+        let depth = self
+            .path
+            .strip_prefix(&root.path)
+            .expect("source in its skills directory")
+            .components()
+            .count();
+        root.readers_for(self.shape, depth)
     }
 }
 
@@ -110,35 +120,19 @@ impl Library {
                 )
             );
             let deployments = self.deployments()?;
-            let depth = change
-                .path
-                .strip_prefix(&root.path)
-                .expect("validated skills directory")
-                .components()
-                .count();
-            let readers = root.readers_for(change.shape, depth);
-            for source in scan.installations.iter().filter(|source| {
-                source.name == next.name
-                    && source.target.is_some()
-                    && source.readers.iter().any(|reader| readers.contains(reader))
-            }) {
-                let managed = deployments.iter().any(|record| {
-                    record.path == source.path
-                        && record.root == source.root
-                        && self
-                            .check_managed(&source.path, &record.variant, record.shape)
-                            .is_ok()
-                });
-                ensure!(
-                    managed,
-                    Text::new(
-                        format!(
-                            "An external skill with this name is installed at {}. Resolve its source first.",
-                            source.path.display()
-                        ),
-                        format!("{} 已有外部同名技能，请先解决来源。", source.path.display()),
-                    )
-                );
+            let readers = change.readers_in(root);
+            if let Some(source) = same_name_sources(&next.name, &readers, scan.installations.iter())
+                .find(|source| {
+                    !deployments.iter().any(|record| {
+                        record.path == source.path
+                            && record.root == source.root
+                            && self
+                                .check_managed(&source.path, &record.variant, record.shape)
+                                .is_ok()
+                    })
+                })
+            {
+                return Err(external_notice(source).message.into());
             }
         }
         journal::change(
@@ -146,7 +140,7 @@ impl Library {
             &change.path,
             next.is_some(),
             change.stamp.clone(),
-            |staged| {
+            |staged, _| {
                 if let Some(next) = &next {
                     symlink(next.link_target(change.shape), staged)?;
                 }
@@ -210,6 +204,26 @@ impl Snapshot {
             return plan;
         };
         let mut changes = BTreeMap::new();
+        let add_change = |change: LinkChange,
+                          plan: &mut LinkPlan,
+                          changes: &mut BTreeMap<PathBuf, LinkChange>| {
+            let conflicts: Vec<_> = same_name_sources(
+                name,
+                &change.readers,
+                group
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.owned_by.is_none())
+                    .map(|entry| &entry.source),
+            )
+            .map(external_notice)
+            .collect();
+            if conflicts.is_empty() {
+                changes.insert(change.path.clone(), change);
+            } else {
+                plan.notes.extend(conflicts);
+            }
+        };
         // A harness with only a shared directory goes first, so the bulk operation can reuse it.
         let mut targets = targets
             .iter()
@@ -265,10 +279,16 @@ impl Snapshot {
             if !existing.is_empty() {
                 for entry in existing {
                     if entry.owned_by.as_deref() != Some(variant_id) {
-                        changes.insert(
-                            entry.source.path.clone(),
-                            change_for_entry(entry, Some(variant_id.to_owned())),
-                        );
+                        let root = self
+                            .scan
+                            .roots
+                            .iter()
+                            .find(|root| root.path == entry.source.root);
+                        let mut change = change_for_entry(entry, Some(variant_id.to_owned()));
+                        if let Some(root) = root {
+                            change.readers = change.readers_in(root);
+                        }
+                        add_change(change, &mut plan, &mut changes);
                     }
                 }
                 continue;
@@ -302,17 +322,18 @@ impl Snapshot {
             }
             match identity(&path) {
                 Ok(None) => {
-                    changes.insert(
-                        path.clone(),
+                    add_change(
                         LinkChange {
                             path,
-                            readers: root.readers.clone(),
+                            readers: root.readers_for(Shape::Directory, 1),
                             root: root.path.clone(),
                             previous: None,
                             next: Some(variant_id.to_owned()),
                             shape: Shape::Directory,
                             stamp: None,
                         },
+                        &mut plan,
+                        &mut changes,
                     );
                 }
                 Ok(Some(_)) => plan.notes.push(Diagnostic {
@@ -340,7 +361,7 @@ impl Snapshot {
         self.scan
             .roots
             .iter()
-            .filter(|root| root.preferred.iter().any(|name| name == harness))
+            .filter(|root| !root.blocked && root.preferred.iter().any(|name| name == harness))
             .min_by_key(|root| {
                 (
                     root.readers.len() != 1,
@@ -349,6 +370,31 @@ impl Snapshot {
                     &root.path,
                 )
             })
+    }
+}
+
+fn same_name_sources<'a>(
+    name: &'a str,
+    readers: &'a [String],
+    sources: impl Iterator<Item = &'a Installation> + 'a,
+) -> impl Iterator<Item = &'a Installation> {
+    sources.filter(move |source| {
+        source.name == name
+            && source.target.is_some()
+            && source.readers.iter().any(|reader| readers.contains(reader))
+    })
+}
+
+fn external_notice(source: &Installation) -> Diagnostic {
+    Diagnostic {
+        path: source.path.clone(),
+        message: Text::new(
+            format!(
+                "An external skill with this name is installed at {}. Resolve its source first.",
+                source.path.display()
+            ),
+            format!("{} 已有外部同名技能，请先解决来源。", source.path.display()),
+        ),
     }
 }
 
