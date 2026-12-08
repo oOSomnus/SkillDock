@@ -16,10 +16,11 @@ use crate::{
     package,
 };
 
-use super::{Entry, Library, Report, SkillGroup, Snapshot, guard_root, record_deployment};
+use super::{Entry, Library, Report, SkillGroup, Snapshot, Variant, guard_root, record_deployment};
 
 #[derive(Clone, Debug)]
 pub struct LinkChange {
+    pub skill_name: String,
     pub path: PathBuf,
     pub readers: Vec<String>,
     root: PathBuf,
@@ -55,8 +56,7 @@ pub struct LinkPlan {
 }
 
 impl LinkPlan {
-    fn with_changes(mut self, changes: impl Iterator<Item = LinkChange>, scan: &Scan) -> Self {
-        self.changes = changes.collect();
+    fn with_affected_readers(mut self, scan: &Scan) -> Self {
         let aliases = link_alias_readers(scan, &self.changes);
         for change in &mut self.changes {
             include_alias_readers(&mut change.readers, aliases.get(&change.path));
@@ -219,24 +219,120 @@ impl Snapshot {
         targets: &[String],
         enable: bool,
     ) -> LinkPlan {
-        let mut plan = LinkPlan::default();
         let Some(group) = self.groups.iter().find(|group| group.name == name) else {
-            return plan;
+            return LinkPlan::default();
         };
         let Some(variant) = group
             .variants
             .iter()
             .find(|variant| variant.id == variant_id)
         else {
-            return plan;
+            return LinkPlan::default();
         };
-        if !enable {
-            return self.plan_disabling(
-                group,
-                Some(variant_id),
-                targets.iter().map(String::as_str),
-            );
+        let plan = if enable {
+            self.plan_enabling(group, variant, targets)
+        } else {
+            self.plan_disabling(group, Some(variant_id), targets.iter().map(String::as_str))
+        };
+        plan.with_affected_readers(&self.scan)
+    }
+
+    /// Plans one requested state for the selected skills in the given tools.
+    pub fn plan_bulk_links(
+        &self,
+        names: &BTreeSet<String>,
+        targets: &[String],
+        enable: bool,
+    ) -> LinkPlan {
+        let mut plan = LinkPlan::default();
+        for group in self
+            .groups
+            .iter()
+            .filter(|group| names.contains(&group.name))
+        {
+            let group_plan = if enable {
+                self.plan_bulk_enabling(group, targets)
+            } else {
+                self.plan_disabling(group, None, targets.iter().map(String::as_str))
+            };
+            plan.changes.extend(group_plan.changes);
+            plan.notes
+                .extend(group_plan.notes.into_iter().map(|mut note| {
+                    note.message = note.message.prefixed(Text::plain(group.name.clone()));
+                    note
+                }));
         }
+        plan.with_affected_readers(&self.scan)
+    }
+
+    fn plan_bulk_enabling(&self, group: &SkillGroup, targets: &[String]) -> LinkPlan {
+        let mut plan = LinkPlan::default();
+        let mut missing = Vec::new();
+        for target in targets {
+            let visible: Vec<_> = group
+                .entries
+                .iter()
+                .filter(|entry| entry.source.readers.contains(target))
+                .collect();
+            if visible.is_empty() {
+                missing.push(target.clone());
+            } else if let Some(entry) = visible
+                .iter()
+                .find(|entry| entry.owned_by.is_none() && entry.source.target.is_some())
+            {
+                plan.notes.push(external_notice(&entry.source));
+            } else if !visible
+                .iter()
+                .any(|entry| entry.source.target.is_some() && entry.source.warning.is_none())
+            {
+                plan.notes.push(Diagnostic {
+                    path: visible[0].source.path.clone(),
+                    message: Text::new(
+                        format!("{target} has an unreadable deployment. Check Sources & versions."),
+                        format!("{target} 的部署无法读取，请检查「来源与版本」。"),
+                    ),
+                });
+            }
+        }
+        if missing.is_empty() {
+            return plan;
+        }
+
+        let mut versions = group
+            .variants
+            .iter()
+            .filter(|variant| variant.digest.is_some());
+        let message = match (versions.next(), versions.next()) {
+            (Some(variant), None) => {
+                let planned = self.plan_enabling(group, variant, &missing);
+                plan.changes = planned.changes;
+                plan.notes.extend(planned.notes);
+                return plan;
+            }
+            (Some(_), Some(_)) => Text::new(
+                "Multiple library versions are available. Choose one in Sources & versions.",
+                "有多个可用的资料库版本，请在「来源与版本」中选择。",
+            ),
+            _ if group.variants.is_empty() => Text::new(
+                "Migrate this skill to the library before enabling it.",
+                "请先将此技能迁入资料库。",
+            ),
+            _ => Text::new(
+                "No library version is readable. Check Sources & versions.",
+                "资料库版本均无法读取，请检查「来源与版本」。",
+            ),
+        };
+        plan.notes.push(Diagnostic {
+            path: PathBuf::new(),
+            message,
+        });
+        plan
+    }
+
+    fn plan_enabling(&self, group: &SkillGroup, variant: &Variant, targets: &[String]) -> LinkPlan {
+        let name = group.name.as_str();
+        let variant_id = variant.id.as_str();
+        let mut plan = LinkPlan::default();
         let mut changes = BTreeMap::new();
         let add_change = |mut change: LinkChange,
                           root: &Root,
@@ -303,7 +399,7 @@ impl Snapshot {
                             .find(|root| root.path == entry.source.root)
                             .expect("source has a scanned skills directory");
                         add_change(
-                            change_for_entry(entry, Some(variant_id.to_owned())),
+                            change_for_entry(group, entry, Some(variant_id.to_owned())),
                             root,
                             &mut plan,
                             &mut changes,
@@ -343,6 +439,7 @@ impl Snapshot {
                 Ok(None) => {
                     add_change(
                         LinkChange {
+                            skill_name: group.name.clone(),
                             path,
                             readers: Vec::new(),
                             root: root.path.clone(),
@@ -369,7 +466,8 @@ impl Snapshot {
                 }),
             }
         }
-        plan.with_changes(changes.into_values(), &self.scan)
+        plan.changes = changes.into_values().collect();
+        plan
     }
 
     /// Plans to remove all managed links for a skill that are read by this tool.
@@ -379,6 +477,7 @@ impl Snapshot {
             .find(|group| group.name == name)
             .map_or_else(LinkPlan::default, |group| {
                 self.plan_disabling(group, None, std::iter::once(target))
+                    .with_affected_readers(&self.scan)
             })
     }
 
@@ -401,7 +500,7 @@ impl Snapshot {
                             .iter()
                             .find(|root| root.path == entry.source.root)
                             .expect("source has a scanned skills directory");
-                        let mut change = change_for_entry(entry, None);
+                        let mut change = change_for_entry(group, entry, None);
                         // Broken links can be scanned using a fallback shape.
                         change.readers = change.readers_in(root);
                         if change.readers.iter().any(|reader| reader == target) {
@@ -428,7 +527,8 @@ impl Snapshot {
                 });
             }
         }
-        plan.with_changes(changes.into_values(), &self.scan)
+        plan.changes = changes.into_values().collect();
+        plan
     }
 
     fn preferred_root(&self, harness: &str) -> Option<&Root> {
@@ -502,8 +602,9 @@ fn external_notice(source: &Installation) -> Diagnostic {
     }
 }
 
-fn change_for_entry(entry: &Entry, next: Option<String>) -> LinkChange {
+fn change_for_entry(group: &SkillGroup, entry: &Entry, next: Option<String>) -> LinkChange {
     LinkChange {
+        skill_name: group.name.clone(),
         path: entry.source.path.clone(),
         readers: entry.source.readers.clone(),
         root: entry.source.root.clone(),

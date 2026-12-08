@@ -12,7 +12,7 @@ use super::{
     display_path, div, issue, item, library_version, page, path_label, primary, px, scroll,
     section_text, subtle, tag,
 };
-use crate::desktop::{Migration, MigrationStatus, Panel, theme::*};
+use crate::desktop::{BulkLinkPreview, Migration, MigrationStatus, Panel, theme::*};
 
 impl Desktop {
     pub(super) fn migration(&self, plan: &Migration, cx: &Context<Self>) -> Div {
@@ -421,50 +421,80 @@ impl Desktop {
         )
     }
 
-    pub(super) fn link_preview(&self, plan: &LinkPlan, cx: &Context<Self>) -> Div {
+    pub(super) fn link_preview(
+        &self,
+        plan: &LinkPlan,
+        bulk: Option<&BulkLinkPreview>,
+        cx: &Context<Self>,
+    ) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
+        let title = match bulk {
+            Some(preview) if preview.enable => {
+                language.text("Enable selected skills", "批量启用技能")
+            }
+            Some(_) => language.text("Disable selected skills", "批量停用技能"),
+            None => language.text("Confirm deployment changes", "确认部署变更"),
+        };
         page(
             palette,
-            language.text("Confirm deployment changes", "确认部署变更"),
+            title,
             scroll("link-preview")
                 .flex()
                 .flex_col()
                 .gap_4()
+                .children(bulk.map(|preview| {
+                    subtle(
+                        palette,
+                        preview.tool.clone().unwrap_or_else(|| {
+                            language
+                                .text("All detected tools", "所有已检测到的工具")
+                                .into()
+                        }),
+                    )
+                }))
                 .when(plan.changes.is_empty(), |view| {
                     view.child(subtle(
                         palette,
                         language.text("No links need updating.", "没有需要修改的链接。"),
                     ))
                 })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .children(plan.changes.iter().map(|change| {
-                            let action = if change.replacing() {
-                                language.text("Use this version", "换用此版本")
-                            } else if change.enabling() {
-                                language.text("Enable", "启用")
-                            } else {
-                                language.text("Disable", "停用")
-                            };
-                            item(
-                                palette,
-                                format!(
-                                    "{action} {}",
-                                    change.readers.join(language.text(", ", "、"))
-                                ),
-                                display_path(&change.path),
-                            )
-                            .when(change.readers.len() > 1, |row| {
-                                row.child(tag(
-                                    palette,
-                                    language.text("Multiple tools", "影响多个工具"),
-                                    false,
-                                ))
-                            })
-                        })),
+                .children(
+                    plan.changes
+                        .chunk_by(|a, b| a.skill_name == b.skill_name)
+                        .map(|changes| {
+                            div()
+                                .when(bulk.is_some(), |section| {
+                                    section.child(section_text(changes[0].skill_name.clone()))
+                                })
+                                .children(changes.iter().map(|change| {
+                                    let action = if change.replacing() {
+                                        language.text("Use this version", "换用此版本")
+                                    } else if change.enabling() {
+                                        language.text("Enable", "启用")
+                                    } else {
+                                        language.text("Disable", "停用")
+                                    };
+                                    item(
+                                        palette,
+                                        format!(
+                                            "{action} {}",
+                                            change.readers.join(language.text(", ", "、"))
+                                        ),
+                                        display_path(&change.path),
+                                    )
+                                    .when(
+                                        change.readers.len() > 1,
+                                        |row| {
+                                            row.child(tag(
+                                                palette,
+                                                language.text("Multiple tools", "影响多个工具"),
+                                                false,
+                                            ))
+                                        },
+                                    )
+                                }))
+                        }),
                 )
                 .children(plan.notes.iter().map(|item| issue(palette, language, item))),
             div()

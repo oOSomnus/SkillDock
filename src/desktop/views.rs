@@ -1,3 +1,4 @@
+mod bulk_selection;
 mod detail;
 mod operations;
 mod tool_skills;
@@ -196,23 +197,13 @@ impl Desktop {
         let language = self.language;
         let palette = Palette::current(cx);
         let query = self.search.read(cx).value().trim().to_lowercase();
+        let reviewing_bulk = matches!(self.panel, Panel::Link { bulk: Some(_), .. });
         let groups: Vec<_> = self
             .snapshot
             .groups
             .iter()
             .filter(|group| {
-                let passes_filter = match &self.filter {
-                    Filter::All => true,
-                    Filter::Conflicts => group.conflict(),
-                    Filter::Harness(harness) => {
-                        !group.variants.is_empty()
-                            || group
-                                .entries
-                                .iter()
-                                .any(|entry| entry.source.readers.contains(harness))
-                    }
-                };
-                passes_filter
+                self.filter.includes(group)
                     && (query.is_empty()
                         || group.name.to_lowercase().contains(&query)
                         || group.description().to_lowercase().contains(&query)
@@ -276,16 +267,17 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(Input::new(&self.search).w_full())
+                    .child(Input::new(&self.search).w_full().disabled(reviewing_bulk))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .child(
                                 control("filters", current_filter)
                                     .ghost()
-                                    .disabled(self.busy)
+                                    .disabled(self.busy || reviewing_bulk)
                                     .text_color(color(palette.accent))
                                     .px_1()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -295,13 +287,28 @@ impl Desktop {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .text_color(color(palette.muted))
-                                    .child(language.count(groups.len(), "item", "items", "项")),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(self.bulk_selection.is_none(), |row| {
+                                        row.child(
+                                            subtle(
+                                                palette,
+                                                language.count(groups.len(), "item", "items", "项"),
+                                            )
+                                            .text_size(px(12.)),
+                                        )
+                                    })
+                                    .when(self.filter != Filter::Conflicts, |row| {
+                                        row.child(self.bulk_mode_button(groups.is_empty(), cx))
+                                    }),
                             ),
                     )
                     .when(self.show_filters, |row| row.child(self.filters(cx))),
             )
+            .when_some(self.bulk_selection.as_ref(), |sidebar, selected| {
+                sidebar.child(self.bulk_controls(&groups, selected, cx))
+            })
             .child(list)
     }
 
@@ -319,8 +326,7 @@ impl Desktop {
                     .disabled(self.busy)
                     .with_size(Size::Small)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.filter = Filter::All;
-                        this.show_filters = false;
+                        this.set_filter(Filter::All);
                         cx.notify();
                     })),
             )
@@ -333,8 +339,7 @@ impl Desktop {
                 .disabled(self.busy)
                 .with_size(Size::Small)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.filter = Filter::Conflicts;
-                    this.show_filters = false;
+                    this.set_filter(Filter::Conflicts);
                     cx.notify();
                 })),
             )
@@ -344,8 +349,7 @@ impl Desktop {
                     .disabled(self.busy)
                     .with_size(Size::Small)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.filter = Filter::Harness(name.clone());
-                        this.show_filters = false;
+                        this.set_filter(Filter::Harness(name.clone()));
                         cx.notify();
                     }))
             }))
@@ -380,7 +384,7 @@ impl Desktop {
         } else {
             language.text("Unmanaged", "尚未接管").into()
         };
-        self.skill_button(group, state, conflict, cx)
+        self.skill_list_row(group, self.skill_button(group, state, conflict, cx), cx)
     }
 
     fn skill_button(
@@ -564,7 +568,9 @@ impl Desktop {
             Panel::Migration(plan) => self.migration(plan, cx).into_any_element(),
             Panel::Targets => self.targets(cx).into_any_element(),
             Panel::AddRoot(_) => self.add_root_view(cx).into_any_element(),
-            Panel::Link(plan) => self.link_preview(plan, cx).into_any_element(),
+            Panel::Link { plan, bulk } => self
+                .link_preview(plan, bulk.as_ref(), cx)
+                .into_any_element(),
             Panel::Delete(plan) => self.delete_preview(plan, cx).into_any_element(),
             Panel::History => self.history_view(cx).into_any_element(),
             Panel::Issues => self.issues_view(cx).into_any_element(),
