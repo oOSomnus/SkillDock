@@ -1,7 +1,7 @@
 use crate::i18n::{LocalizedContext, LocalizedText as Text};
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
@@ -13,9 +13,10 @@ use rusqlite::OptionalExtension;
 use crate::{
     discovery::{Diagnostic, Installation, Root, Scan, Shape},
     journal::{self, bytes, identity},
+    package,
 };
 
-use super::{Entry, Library, Report, Snapshot, guard_root, record_deployment};
+use super::{Entry, Library, Report, SkillGroup, Snapshot, guard_root, record_deployment};
 
 #[derive(Clone, Debug)]
 pub struct LinkChange {
@@ -53,20 +54,43 @@ pub struct LinkPlan {
     pub notes: Vec<Diagnostic>,
 }
 
+impl LinkPlan {
+    fn with_changes(mut self, changes: impl Iterator<Item = LinkChange>, scan: &Scan) -> Self {
+        self.changes = changes.collect();
+        let aliases = link_alias_readers(scan, &self.changes);
+        for change in &mut self.changes {
+            include_alias_readers(&mut change.readers, aliases.get(&change.path));
+        }
+        self.notes
+            .sort_by(|a, b| (&a.path, &a.message).cmp(&(&b.path, &b.message)));
+        self.notes
+            .dedup_by(|a, b| a.path == b.path && a.message == b.message);
+        self
+    }
+}
+
 impl Library {
     pub fn apply_links(&mut self, plan: LinkPlan) -> Result<Report> {
         let scan = self.scan()?;
+        let aliases = link_alias_readers(&scan, &plan.changes);
         let mut report = Report {
             notes: plan.notes,
             ..Report::default()
         };
         for change in plan.changes {
-            report.attempt(change.path.clone(), || self.apply_link(&change, &scan));
+            report.attempt(change.path.clone(), || {
+                self.apply_link(&change, &scan, aliases.get(&change.path))
+            });
         }
         Ok(report)
     }
 
-    fn apply_link(&mut self, change: &LinkChange, scan: &Scan) -> Result<()> {
+    fn apply_link(
+        &mut self,
+        change: &LinkChange,
+        scan: &Scan,
+        alias_readers: Option<&BTreeSet<String>>,
+    ) -> Result<()> {
         let root = scan
             .roots
             .iter()
@@ -84,9 +108,10 @@ impl Library {
         );
         guard_root(&change.root, &change.path)?;
         let readers = change.readers_in(root);
+        let mut affected_readers = readers.clone();
+        include_alias_readers(&mut affected_readers, alias_readers);
         ensure!(
-            identity(&change.path)? == change.stamp
-                && (!change.enabling() || readers == change.readers),
+            identity(&change.path)? == change.stamp && affected_readers == change.readers,
             Text::new(
                 "The destination changed after the preview. Rescan and try again.",
                 "目标在预览之后发生变化，请刷新"
@@ -205,6 +230,13 @@ impl Snapshot {
         else {
             return plan;
         };
+        if !enable {
+            return self.plan_disabling(
+                group,
+                Some(variant_id),
+                targets.iter().map(String::as_str),
+            );
+        }
         let mut changes = BTreeMap::new();
         let add_change = |mut change: LinkChange,
                           root: &Root,
@@ -245,25 +277,6 @@ impl Snapshot {
                 .iter()
                 .filter(|entry| entry.source.readers.contains(target))
                 .collect::<Vec<_>>();
-            let owned = visible
-                .iter()
-                .filter(|entry| entry.owned_by.as_deref() == Some(variant_id));
-            if !enable {
-                for entry in owned {
-                    changes.insert(entry.source.path.clone(), change_for_entry(entry, None));
-                }
-                if visible
-                    .iter()
-                    .any(|entry| entry.source.target.is_some() && entry.owned_by.is_none())
-                {
-                    plan.notes.push(Diagnostic {
-                        path: root.map_or_else(PathBuf::new, |root| root.path.clone()),
-                        message: Text::new(format!("{target} still has an external copy. Migrate it before disabling it."), format!("{target} 还有外部副本，需先接管才能停用")),
-                    });
-                }
-                continue;
-            }
-
             let unowned: Vec<_> = visible
                 .iter()
                 .filter(|entry| entry.owned_by.is_none() && entry.source.target.is_some())
@@ -356,12 +369,66 @@ impl Snapshot {
                 }),
             }
         }
-        plan.changes = changes.into_values().collect();
-        plan.notes
-            .sort_by(|a, b| (&a.path, &a.message).cmp(&(&b.path, &b.message)));
-        plan.notes
-            .dedup_by(|a, b| a.path == b.path && a.message == b.message);
-        plan
+        plan.with_changes(changes.into_values(), &self.scan)
+    }
+
+    /// Plans to remove all managed links for a skill that are read by this tool.
+    pub fn plan_tool_disable(&self, name: &str, target: &str) -> LinkPlan {
+        self.groups
+            .iter()
+            .find(|group| group.name == name)
+            .map_or_else(LinkPlan::default, |group| {
+                self.plan_disabling(group, None, std::iter::once(target))
+            })
+    }
+
+    fn plan_disabling<'a>(
+        &self,
+        group: &SkillGroup,
+        variant_id: Option<&str>,
+        targets: impl IntoIterator<Item = &'a str>,
+    ) -> LinkPlan {
+        let mut plan = LinkPlan::default();
+        let mut changes = BTreeMap::new();
+        for target in targets {
+            let mut external = false;
+            for entry in &group.entries {
+                if let Some(owner) = &entry.owned_by {
+                    if variant_id.is_none_or(|id| id == owner) {
+                        let root = self
+                            .scan
+                            .roots
+                            .iter()
+                            .find(|root| root.path == entry.source.root)
+                            .expect("source has a scanned skills directory");
+                        let mut change = change_for_entry(entry, None);
+                        // Broken links can be scanned using a fallback shape.
+                        change.readers = change.readers_in(root);
+                        if change.readers.iter().any(|reader| reader == target) {
+                            changes.insert(entry.source.path.clone(), change);
+                        }
+                    }
+                } else if entry.source.target.is_some()
+                    && entry.source.readers.iter().any(|reader| reader == target)
+                {
+                    external = true;
+                }
+            }
+            if external {
+                plan.notes.push(Diagnostic {
+                    path: self
+                        .preferred_root(target)
+                        .map_or_else(PathBuf::new, |root| root.path.clone()),
+                    message: Text::new(
+                        format!(
+                            "{target} still has an external copy. Migrate it before disabling it."
+                        ),
+                        format!("{target} 还有外部副本，需先接管才能停用"),
+                    ),
+                });
+            }
+        }
+        plan.with_changes(changes.into_values(), &self.scan)
     }
 
     fn preferred_root(&self, harness: &str) -> Option<&Root> {
@@ -377,6 +444,36 @@ impl Snapshot {
                     &root.path,
                 )
             })
+    }
+}
+
+// A symlink in another tool's root can depend on the destination, even if it is currently broken.
+fn link_alias_readers(scan: &Scan, changes: &[LinkChange]) -> BTreeMap<PathBuf, BTreeSet<String>> {
+    let mut readers: BTreeMap<_, BTreeSet<_>> = changes
+        .iter()
+        .map(|change| (change.path.clone(), BTreeSet::new()))
+        .collect();
+    if readers.is_empty() {
+        return readers;
+    }
+    for source in &scan.installations {
+        if let (Some(link), Some(parent)) = (&source.link, source.path.parent()) {
+            let _ = package::resolve_link(parent, link, |path| {
+                if let Some(affected) = readers.get_mut(path) {
+                    affected.extend(source.readers.iter().cloned());
+                }
+                true
+            });
+        }
+    }
+    readers
+}
+
+fn include_alias_readers(readers: &mut Vec<String>, aliases: Option<&BTreeSet<String>>) {
+    if let Some(aliases) = aliases {
+        readers.extend(aliases.iter().cloned());
+        readers.sort();
+        readers.dedup();
     }
 }
 

@@ -1,5 +1,6 @@
 mod detail;
 mod operations;
+mod tool_skills;
 
 use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
@@ -203,10 +204,13 @@ impl Desktop {
                 let passes_filter = match &self.filter {
                     Filter::All => true,
                     Filter::Conflicts => group.conflict(),
-                    Filter::Harness(harness) => group
-                        .entries
-                        .iter()
-                        .any(|entry| entry.source.readers.contains(harness)),
+                    Filter::Harness(harness) => {
+                        !group.variants.is_empty()
+                            || group
+                                .entries
+                                .iter()
+                                .any(|entry| entry.source.readers.contains(harness))
+                    }
                 };
                 passes_filter
                     && (query.is_empty()
@@ -224,6 +228,10 @@ impl Desktop {
             Filter::Conflicts => language.text("Name conflict", "同名冲突").to_owned(),
             Filter::Harness(harness) => harness.clone(),
         };
+        let tool = match &self.filter {
+            Filter::Harness(tool) => Some(tool),
+            _ => None,
+        };
         let list = div()
             .id("skill-list")
             .flex_1()
@@ -231,7 +239,7 @@ impl Desktop {
             .overflow_y_scroll()
             .px_3()
             .pb_3()
-            .when(groups.is_empty(), |this| {
+            .when(groups.is_empty() && tool.is_none(), |this| {
                 this.child(
                     div()
                         .p_3()
@@ -244,7 +252,12 @@ impl Desktop {
                         }),
                 )
             })
-            .children(groups.iter().map(|group| self.skill_row(group, cx)));
+            .map(|list| match tool {
+                Some(tool) => {
+                    list.child(self.tool_skill_list(&groups, tool, !query.is_empty(), cx))
+                }
+                None => list.children(groups.iter().map(|group| self.skill_row(group, cx))),
+            });
 
         div()
             .flex()
@@ -272,6 +285,7 @@ impl Desktop {
                             .child(
                                 control("filters", current_filter)
                                     .ghost()
+                                    .disabled(self.busy)
                                     .text_color(color(palette.accent))
                                     .px_1()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -302,6 +316,7 @@ impl Desktop {
             .child(
                 control("filter-all", language.text("All", "全部"))
                     .outline()
+                    .disabled(self.busy)
                     .with_size(Size::Small)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.filter = Filter::All;
@@ -315,6 +330,7 @@ impl Desktop {
                     language.text("Name conflict", "同名冲突"),
                 )
                 .outline()
+                .disabled(self.busy)
                 .with_size(Size::Small)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.filter = Filter::Conflicts;
@@ -325,6 +341,7 @@ impl Desktop {
             .children(names.into_iter().map(|name| {
                 control(key(format!("filter-{name}")), name.clone())
                     .outline()
+                    .disabled(self.busy)
                     .with_size(Size::Small)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.filter = Filter::Harness(name.clone());
@@ -336,15 +353,13 @@ impl Desktop {
 
     fn skill_row(&self, group: &SkillGroup, cx: &Context<Self>) -> impl IntoElement {
         let language = self.language;
-        let palette = Palette::current(cx);
-        let active = self.group.as_ref() == Some(&group.name);
-        let name = group.name.clone();
+        let conflict = group.conflict();
         let linked = group
             .entries
             .iter()
             .filter(|entry| entry.owned_by.is_some() && entry.source.target.is_some())
             .count();
-        let state = if group.conflict() {
+        let state = if conflict {
             language.text("Name conflict", "同名冲突").to_owned()
         } else if group.variants.len() > 1 {
             language.count(
@@ -365,6 +380,19 @@ impl Desktop {
         } else {
             language.text("Unmanaged", "尚未接管").into()
         };
+        self.skill_button(group, state, conflict, cx)
+    }
+
+    fn skill_button(
+        &self,
+        group: &SkillGroup,
+        state: impl Into<SharedString>,
+        warning: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let palette = Palette::current(cx);
+        let active = self.group.as_ref() == Some(&group.name);
+        let name = group.name.clone();
         control(key(format!("skill-{name}")), "")
             .ghost()
             .w_full()
@@ -398,13 +426,15 @@ impl Desktop {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .truncate()
                             .text_size(px(12.))
-                            .text_color(color(if group.conflict() {
+                            .text_color(color(if warning {
                                 palette.warning
                             } else {
                                 palette.muted
                             }))
-                            .child(state),
+                            .child(state.into()),
                     ),
             )
             .on_click(

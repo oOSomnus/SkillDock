@@ -19,6 +19,13 @@ use crate::{
 
 use super::{Choice, Entry, Library, Report, Variant, guard_root, record_deployment};
 
+/// Progress through the preparation and link replacement work for a migration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MigrationProgress {
+    Preparing { processed: usize, total: usize },
+    Applying { processed: usize, total: usize },
+}
+
 impl Library {
     fn current_entry<'a>(&self, selection: &Entry, scan: &'a Scan) -> Result<&'a Installation> {
         let source = scan
@@ -141,6 +148,23 @@ impl Library {
         choice: Choice,
         finish_first_run: bool,
     ) -> Result<Report> {
+        self.migrate_with_progress(selections, choice, finish_first_run, |_| {})
+    }
+
+    /// Reports preparation and application progress. Application counts include
+    /// locations that already failed during preparation and require no link change.
+    pub fn migrate_with_progress(
+        &mut self,
+        selections: &[Entry],
+        choice: Choice,
+        finish_first_run: bool,
+        mut progress: impl FnMut(MigrationProgress),
+    ) -> Result<Report> {
+        let total = selections.len();
+        progress(MigrationProgress::Preparing {
+            processed: 0,
+            total,
+        });
         let scan = self.scan()?;
         let mut report = Report::default();
         let mut known = self.variants()?;
@@ -158,7 +182,7 @@ impl Library {
             .filter(|source| source.link.is_some() && source.target.is_some())
             .map(|source| (source.path.as_path(), source))
             .collect();
-        for selection in selections {
+        for (index, selection) in selections.iter().enumerate() {
             match self.ensure_variant(selection, &scan, &mut known) {
                 Ok(original) => {
                     if let Some(selected) = &selected {
@@ -177,11 +201,20 @@ impl Library {
                     message: Text::from_error(&error),
                 }),
             }
+            progress(MigrationProgress::Preparing {
+                processed: index + 1,
+                total,
+            });
         }
+        let skipped = total - prepared.len();
+        progress(MigrationProgress::Applying {
+            processed: skipped,
+            total,
+        });
         let order = migration_order(prepared.iter().map(|(entry, _)| *entry).collect());
         let mut prepared: Vec<_> = prepared.into_iter().enumerate().collect();
         prepared.sort_by_key(|(index, _)| order[*index]);
-        for (_, (entry, original)) in prepared {
+        for (index, (_, (entry, original))) in prepared.into_iter().enumerate() {
             let variant = selected.as_ref().unwrap_or(&original);
             let path = &entry.source.path;
             let replacement = variant.link_target(entry.source.shape);
@@ -199,6 +232,10 @@ impl Library {
                 unmigrated_aliases.remove(path.as_path());
             }
             report.attempt(entry.source.path.clone(), || result);
+            progress(MigrationProgress::Applying {
+                processed: skipped + index + 1,
+                total,
+            });
         }
         if finish_first_run {
             self.finish_first_run()?;
