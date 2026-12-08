@@ -862,6 +862,144 @@ fn tool_link_changes_cover_versions_and_recheck_affected_tools() -> Result<()> {
 }
 
 #[test]
+fn bulk_links_apply_to_selected_skills_across_detected_tools() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let existing = fixture.pack(".cursor/skills", "alpha", "Already enabled in Cursor")?;
+    let disabled = fixture.pack(".cursor/skills", "beta", "Enable in every tool")?;
+    let cursor_review = fixture.pack(".cursor/skills", "review", "Cursor version")?;
+    let pi_review = fixture.pack(".pi/agent/skills", "review", "Pi version")?;
+    let unrelated = fixture.pack(".pi/agent/skills", "unrelated", "Leave enabled")?;
+    let external = fixture.pack(".claude/skills", "external", "External copy")?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let entries: Vec<_> = ["alpha", "beta", "review", "unrelated"]
+        .into_iter()
+        .flat_map(|name| &group(&snapshot, name).entries)
+        .cloned()
+        .collect();
+    assert_eq!(
+        library
+            .migrate(&entries, Choice::KeepVersions, false)?
+            .changed,
+        5
+    );
+    let snapshot = library.snapshot()?;
+    assert_eq!(
+        library
+            .apply_links(snapshot.plan_tool_disable("beta", "Cursor"))?
+            .changed,
+        1
+    );
+    let existing_target = fs::read_link(&existing)?;
+
+    let selected = ["alpha", "beta", "review", "external"]
+        .map(str::to_owned)
+        .into();
+    let snapshot = library.snapshot()?;
+    let targets = snapshot.present_targets();
+    assert_eq!(targets, ["Claude Code", "Cursor", "Pi"]);
+    let enable = snapshot.plan_bulk_links(&selected, &targets, true);
+    assert_eq!(enable.changes.len(), 5, "{enable:?}");
+    assert!(
+        enable
+            .changes
+            .iter()
+            .all(|change| change.enabling() && !change.replacing())
+    );
+    assert!(enable.changes.iter().all(|change| change.path != existing));
+    assert!(enable.notes.iter().any(|note| {
+        let message = note.message.get(Language::English);
+        message.contains("review") && message.contains("Multiple library versions")
+    }));
+    assert!(enable.notes.iter().any(|note| note.path == external));
+    assert_eq!(library.apply_links(enable)?.changed, 5);
+    assert_eq!(fs::read_link(&existing)?, existing_target);
+    assert!(disabled.is_symlink());
+    assert!(!fixture.home.join(".claude/skills/review").exists());
+
+    let snapshot = library.snapshot()?;
+    let disable = snapshot.plan_bulk_links(&selected, &targets, false);
+    assert_eq!(disable.changes.len(), 8, "{disable:?}");
+    assert!(
+        disable
+            .changes
+            .iter()
+            .any(|change| change.path == cursor_review)
+    );
+    assert!(
+        disable
+            .changes
+            .iter()
+            .any(|change| change.path == pi_review)
+    );
+    assert!(
+        disable
+            .notes
+            .iter()
+            .any(|note| note.message.get(Language::English).contains("external"))
+    );
+    assert_eq!(library.apply_links(disable)?.changed, 8);
+    assert!(
+        !existing.exists() && !disabled.exists() && !cursor_review.exists() && !pi_review.exists()
+    );
+    assert!(unrelated.is_symlink());
+    assert!(external.is_dir() && !external.is_symlink());
+    let snapshot = library.snapshot()?;
+    assert_eq!(group(&snapshot, "review").variants.len(), 2);
+    assert_eq!(group(&snapshot, "alpha").variants.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn bulk_tool_disable_previews_shared_readers_and_keeps_stale_positions_safe() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let shared = fixture.pack(".agents/skills", "shared", "Shared skill")?;
+    let cursor = fixture.pack(".cursor/skills", "local", "Cursor copy")?;
+    let pi = fixture.pack(".pi/agent/skills", "local", "Pi copy")?;
+    let mut library = fixture.open()?;
+    let entries = library
+        .snapshot()?
+        .groups
+        .into_iter()
+        .flat_map(|group| group.entries)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        library
+            .migrate(&entries, Choice::KeepVersions, false)?
+            .changed,
+        3
+    );
+    let alias = fixture.home.join(".claude/skills/shared");
+    fs::create_dir_all(alias.parent().unwrap())?;
+    symlink(&shared, &alias)?;
+
+    let selected = ["shared".to_owned(), "local".to_owned()].into();
+    let snapshot = library.snapshot()?;
+    let plan = snapshot.plan_bulk_links(&selected, &["Cursor".into()], false);
+    assert_eq!(plan.changes.len(), 2, "{plan:?}");
+    let shared_change = plan
+        .changes
+        .iter()
+        .find(|change| change.path == shared)
+        .unwrap();
+    assert_eq!(shared_change.skill_name, "shared");
+    assert!(shared_change.readers.contains(&"Cursor".into()));
+    assert!(shared_change.readers.contains(&"Claude Code".into()));
+    assert!(!plan.changes.iter().any(|change| change.path == pi));
+
+    fs::remove_file(&cursor)?;
+    fixture.pack(".cursor/skills", "local", "Changed after preview")?;
+    let report = library.apply_links(plan)?;
+    assert_eq!(report.changed, 1, "{report:?}");
+    assert_eq!(report.notes[0].path, cursor);
+    assert!(cursor.is_dir() && !cursor.is_symlink());
+    assert!(pi.is_symlink());
+    assert!(!shared.exists());
+    assert!(alias.is_symlink());
+    Ok(())
+}
+
+#[test]
 fn apply_keeps_the_preview_readers_for_a_managed_file() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.pack(".claude/skills", "review", "Alternate")?;

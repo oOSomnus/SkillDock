@@ -150,57 +150,60 @@ impl Desktop {
                 } else {
                     section.children(rows.into_iter().map(|(group, skill)| {
                         let (state, action, warning) = skill.copy(language);
+                        let row =
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .pr_2()
+                                .child(self.skill_list_row(
+                                    group,
+                                    self.skill_button(group, state, warning, cx),
+                                    cx,
+                                ));
+                        if self.bulk_selection.is_some() {
+                            return row;
+                        }
                         let name = group.name.clone();
                         let tool = tool.to_owned();
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .pr_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(self.skill_button(group, state, warning, cx)),
-                            )
-                            .child(
-                                control(key(format!("tool-action-{name}")), action)
-                                    .outline()
-                                    .with_size(Size::Small)
-                                    .flex_shrink_0()
-                                    .disabled(self.busy || !matches!(self.panel, Panel::Detail))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let Some(group) = this
-                                            .snapshot
-                                            .groups
-                                            .iter()
-                                            .find(|group| group.name == name)
-                                        else {
+                        row.child(
+                            control(key(format!("tool-action-{name}")), action)
+                                .outline()
+                                .with_size(Size::Small)
+                                .flex_shrink_0()
+                                .disabled(self.busy || !matches!(self.panel, Panel::Detail))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let Some(group) = this
+                                        .snapshot
+                                        .groups
+                                        .iter()
+                                        .find(|group| group.name == name)
+                                    else {
+                                        return;
+                                    };
+                                    let plan = match ToolSkill::for_group(group, &tool) {
+                                        ToolSkill::Managed { .. } => {
+                                            this.snapshot.plan_tool_disable(&name, &tool)
+                                        }
+                                        ToolSkill::Available(id) => this.snapshot.plan_links(
+                                            &name,
+                                            id,
+                                            std::slice::from_ref(&tool),
+                                            true,
+                                        ),
+                                        _ => {
+                                            this.open_skill(
+                                                name.clone(),
+                                                Some(Tab::Sources),
+                                                window,
+                                                cx,
+                                            );
                                             return;
-                                        };
-                                        let plan = match ToolSkill::for_group(group, &tool) {
-                                            ToolSkill::Managed { .. } => {
-                                                this.snapshot.plan_tool_disable(&name, &tool)
-                                            }
-                                            ToolSkill::Available(id) => this.snapshot.plan_links(
-                                                &name,
-                                                id,
-                                                std::slice::from_ref(&tool),
-                                                true,
-                                            ),
-                                            _ => {
-                                                this.open_skill(
-                                                    name.clone(),
-                                                    Some(Tab::Sources),
-                                                    window,
-                                                    cx,
-                                                );
-                                                return;
-                                            }
-                                        };
-                                        this.apply_tool_links(plan, &tool, window, cx);
-                                    })),
-                            )
+                                        }
+                                    };
+                                    this.apply_tool_links(plan, &tool, window, cx);
+                                })),
+                        )
                     }))
                 }
             }))

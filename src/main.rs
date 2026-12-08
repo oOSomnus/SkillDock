@@ -1,14 +1,35 @@
 mod desktop;
 
+use std::borrow::Cow;
+
 use gpui::{
-    App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
-    px, size,
+    App, AppContext, Application, AssetSource, Bounds, KeyBinding, SharedString, TitlebarOptions,
+    WindowBounds, WindowOptions, px, size,
 };
-use gpui_component::Root;
+use gpui_component::{IconName, IconNamed, Root};
+
+struct DesktopAssets;
+
+impl AssetSource for DesktopAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        let check: &[u8] = include_bytes!("desktop/check.svg");
+        Ok((path == IconName::Check.path().as_ref()).then_some(Cow::Borrowed(check)))
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        let check = IconName::Check.path();
+        if check.starts_with(path) {
+            Ok(vec![check])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+}
 
 fn main() {
     use_wslg_xwayland();
-    Application::new().run(|cx: &mut App| {
+    let app = Application::new().with_assets(DesktopAssets);
+    app.run(|cx: &mut App| {
         gpui_component::init(cx);
         cx.bind_keys([
             KeyBinding::new("ctrl-f", desktop::Find, Some("SkillDock")),

@@ -78,10 +78,18 @@ enum Panel {
     Migration(Migration),
     Targets,
     AddRoot(Option<PathBuf>),
-    Link(LinkPlan),
+    Link {
+        plan: LinkPlan,
+        bulk: Option<BulkLinkPreview>,
+    },
     Delete(DeletePlan),
     History,
     Issues,
+}
+
+struct BulkLinkPreview {
+    tool: Option<String>,
+    enable: bool,
 }
 
 #[derive(Default, PartialEq)]
@@ -90,6 +98,22 @@ enum Filter {
     All,
     Conflicts,
     Harness(String),
+}
+
+impl Filter {
+    fn includes(&self, group: &SkillGroup) -> bool {
+        match self {
+            Self::All => true,
+            Self::Conflicts => group.conflict(),
+            Self::Harness(tool) => {
+                !group.variants.is_empty()
+                    || group
+                        .entries
+                        .iter()
+                        .any(|entry| entry.source.readers.contains(tool))
+            }
+        }
+    }
 }
 
 pub struct Desktop {
@@ -110,6 +134,7 @@ pub struct Desktop {
     tab: Tab,
     panel: Panel,
     filter: Filter,
+    bulk_selection: Option<BTreeSet<String>>,
     show_filters: bool,
     search: Entity<InputState>,
     editor: Entity<InputState>,
@@ -202,6 +227,7 @@ impl Desktop {
             tab: Tab::Read,
             panel: Panel::Detail,
             filter: Filter::All,
+            bulk_selection: None,
             show_filters: false,
             search,
             editor,
@@ -314,7 +340,7 @@ impl Desktop {
                 if !self.dirty(cx)
                     && !matches!(
                         self.panel,
-                        Panel::Migration(_) | Panel::Link(_) | Panel::Delete(_)
+                        Panel::Migration(_) | Panel::Link { .. } | Panel::Delete(_)
                     )
                 {
                     let selection = (self.group.clone(), self.selection.clone());
@@ -412,7 +438,19 @@ impl Desktop {
         if let Filter::Harness(tool) = &self.filter
             && !self.snapshot.present_targets().contains(tool)
         {
-            self.filter = Filter::All;
+            self.set_filter(Filter::All);
+            if matches!(self.panel, Panel::Link { bulk: Some(_), .. }) {
+                self.panel = Panel::Detail;
+            }
+        }
+        if let Some(selected) = &mut self.bulk_selection {
+            *selected = self
+                .snapshot
+                .groups
+                .iter()
+                .filter(|group| selected.contains(&group.name) && self.filter.includes(group))
+                .map(|group| group.name.clone())
+                .collect();
         }
         if !self
             .snapshot
@@ -427,6 +465,14 @@ impl Desktop {
         if self.tab == Tab::Edit && !matches!(self.selection, Some(Selection::Library(_))) {
             self.tab = Tab::Read;
         }
+    }
+
+    fn set_filter(&mut self, filter: Filter) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.bulk_selection = None;
+        }
+        self.show_filters = false;
     }
 
     fn group(&self) -> Option<&SkillGroup> {
@@ -833,15 +879,45 @@ impl Desktop {
             return;
         };
         let plan = self.snapshot.plan_links(group, id, &targets, enable);
-        self.panel = Panel::Link(plan);
+        self.panel = Panel::Link { plan, bulk: None };
+        cx.notify();
+    }
+
+    fn plan_bulk_links(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if self.busy || !matches!(self.panel, Panel::Detail) || !self.may_leave(cx) {
+            return;
+        }
+        let Some(selected) = self
+            .bulk_selection
+            .as_ref()
+            .filter(|names| !names.is_empty())
+        else {
+            return;
+        };
+        let (tool, targets) = match &self.filter {
+            Filter::All => (None, self.snapshot.present_targets()),
+            Filter::Harness(tool) => (Some(tool.clone()), vec![tool.clone()]),
+            Filter::Conflicts => return,
+        };
+        if targets.is_empty() {
+            return;
+        }
+
+        self.panel = Panel::Link {
+            plan: self.snapshot.plan_bulk_links(selected, &targets, enable),
+            bulk: Some(BulkLinkPreview { tool, enable }),
+        };
+        self.show_filters = false;
         cx.notify();
     }
 
     fn apply_links(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Panel::Link(plan) = &self.panel else {
+        let Panel::Link { plan, bulk } = &self.panel else {
             return;
         };
-        self.run_link_plan(plan.clone(), window, cx);
+        if !plan.changes.is_empty() {
+            self.run_link_plan(plan.clone(), bulk.is_some(), window, cx);
+        }
     }
 
     fn apply_tool_links(
@@ -859,19 +935,28 @@ impl Desktop {
             return;
         }
         if plan.changes.is_empty() || plan.changes.iter().any(|change| change.readers != [tool]) {
-            self.panel = Panel::Link(plan);
+            self.panel = Panel::Link { plan, bulk: None };
             cx.notify();
         } else {
-            self.run_link_plan(plan, window, cx);
+            self.run_link_plan(plan, false, window, cx);
         }
     }
 
-    fn run_link_plan(&mut self, plan: LinkPlan, window: &Window, cx: &mut Context<Self>) {
+    fn run_link_plan(
+        &mut self,
+        plan: LinkPlan,
+        bulk: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.work(
             window,
             cx,
             move |library| Ok((library.apply_links(plan)?, library.snapshot()?)),
-            |this, (report, snapshot), window, cx| {
+            move |this, (report, snapshot), window, cx| {
+                if bulk {
+                    this.bulk_selection = None;
+                }
                 this.accept_report(report, snapshot, window, cx, |count| {
                     Text::new(
                         format!(
