@@ -18,9 +18,11 @@ use crate::{
     package::{self, SKILL_FILE},
 };
 
+mod deletion;
 mod links;
 mod migration;
 
+pub use deletion::{DeleteLocation, DeletePlan, DeleteTarget};
 pub use links::{LinkChange, LinkPlan};
 
 const SCHEMA: &str = "
@@ -33,6 +35,9 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS migrations (
         id TEXT PRIMARY KEY, path BLOB NOT NULL, root BLOB NOT NULL, variant TEXT NOT NULL REFERENCES variants (id),
         file BOOLEAN NOT NULL, restored BOOLEAN NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS deleted_variants (
+        id TEXT PRIMARY KEY NOT NULL REFERENCES variants (id)
     );
 ";
 
@@ -68,6 +73,13 @@ pub struct Entry {
 impl Entry {
     pub fn adoptable(&self) -> bool {
         self.owned_by.is_none() && self.digest.is_some() && package::valid_name(&self.source.name)
+    }
+
+    pub fn deletable(&self) -> bool {
+        self.owned_by.is_none()
+            && self.stamp.is_some()
+            && (self.source.link.is_some()
+                || self.source.target.as_ref() == Some(&self.source.path))
     }
 }
 
@@ -139,8 +151,19 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn pending_migration_count(&self) -> usize {
+        self.groups
+            .iter()
+            .flat_map(|group| &group.entries)
+            .filter(|entry| entry.adoptable())
+            .map(|entry| &entry.source.path)
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
     pub fn suggested_migrations(&self) -> Vec<Entry> {
         let mut result = Vec::new();
+        let mut included = BTreeSet::new();
         for group in self.groups.iter().filter(|group| !group.conflict()) {
             let known_targets: BTreeSet<_> = group
                 .entries
@@ -170,6 +193,7 @@ impl Snapshot {
                                     .as_deref()
                                     .is_some_and(|target| known_targets.contains(target)))
                     })
+                    .filter(|entry| included.insert(&entry.source.path))
                     .cloned(),
             );
         }
@@ -532,9 +556,10 @@ impl Library {
     }
 
     fn variants(&self) -> Result<Vec<Variant>> {
-        let mut query = self
-            .db
-            .prepare("SELECT id, name, origin FROM variants ORDER BY rowid")?;
+        let mut query = self.db.prepare(
+            "SELECT id, name, origin FROM variants
+                      WHERE id NOT IN (SELECT id FROM deleted_variants) ORDER BY rowid",
+        )?;
         let variants = query
             .query_map([], |row| {
                 let id: String = row.get(0)?;
@@ -573,7 +598,8 @@ impl Library {
         let row = self
             .db
             .query_row(
-                "SELECT name, origin FROM variants WHERE id = ?",
+                "SELECT name, origin FROM variants
+                 WHERE id = ? AND id NOT IN (SELECT id FROM deleted_variants)",
                 [id],
                 |row| Ok((row.get(0)?, journal::path(row.get(1)?))),
             )

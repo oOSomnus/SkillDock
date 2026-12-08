@@ -440,8 +440,10 @@ impl Desktop {
         let (text, problem) = self
             .notice
             .as_ref()
+            .map(|(text, problem)| (text, *problem))
+            .or_else(|| self.scan_error.as_ref().map(|text| (text, true)))
             .map_or((default, false), |(text, problem)| {
-                (text.get(language).to_owned(), *problem)
+                (text.get(language).to_owned(), problem)
             });
         let issues = self.snapshot.scan.diagnostics.len() + self.report.notes.len();
         div()
@@ -467,28 +469,61 @@ impl Desktop {
                     }))
                     .child(text),
             )
-            .when(issues > 0, |bar| {
-                bar.child(
-                    control(
-                        "issues",
-                        match language {
-                            Language::English => {
-                                format!("View {}", language.count(issues, "notice", "notices", ""))
-                            }
-                            Language::Chinese => format!("查看 {issues} 条提示"),
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .when(
+                        !self.snapshot.first_run && self.pending_migrations > 0,
+                        |row| {
+                            row.child(
+                                control(
+                                    "pending-migration",
+                                    match language {
+                                        Language::English => format!(
+                                            "Pending migration · {}",
+                                            self.pending_migrations
+                                        ),
+                                        Language::Chinese => {
+                                            format!("待迁移 · {}", self.pending_migrations)
+                                        }
+                                    },
+                                )
+                                .outline()
+                                .with_size(Size::Small)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.review_pending(window, cx),
+                                )),
+                            )
                         },
                     )
-                    .ghost()
-                    .with_size(Size::Small)
-                    .flex_shrink_0()
-                    .disabled(self.busy)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.open_panel(Panel::Issues, window, cx)
-                        }),
-                    ),
-                )
-            })
+                    .when(issues > 0, |row| {
+                        row.child(
+                            control(
+                                "issues",
+                                match language {
+                                    Language::English => {
+                                        format!(
+                                            "View {}",
+                                            language.count(issues, "notice", "notices", "")
+                                        )
+                                    }
+                                    Language::Chinese => format!("查看 {issues} 条提示"),
+                                },
+                            )
+                            .ghost()
+                            .with_size(Size::Small)
+                            .flex_shrink_0()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| this.open_panel(Panel::Issues, window, cx),
+                            )),
+                        )
+                    }),
+            )
     }
 
     fn main_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -498,6 +533,7 @@ impl Desktop {
             Panel::Targets => self.targets(cx).into_any_element(),
             Panel::AddRoot(_) => self.add_root_view(cx).into_any_element(),
             Panel::Link(plan) => self.link_preview(plan, cx).into_any_element(),
+            Panel::Delete(plan) => self.delete_preview(plan, cx).into_any_element(),
             Panel::History => self.history_view(cx).into_any_element(),
             Panel::Issues => self.issues_view(cx).into_any_element(),
         }

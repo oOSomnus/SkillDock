@@ -1,6 +1,6 @@
 use skilldock::{
     i18n::Language,
-    library::{Entry, SkillGroup},
+    library::{DeleteTarget, Entry, SkillGroup},
 };
 
 use super::{
@@ -300,7 +300,7 @@ impl Desktop {
                             )
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    this.show_migration(false, Some(name.clone()));
+                                    this.show_migration(false, Some(name.clone()), false);
                                     cx.notify();
                                 },
                             )),
@@ -314,6 +314,7 @@ impl Desktop {
                         .flex_col()
                         .child(subtle(palette, language.text("In library", "资料库")))
                         .children(group.variants.iter().enumerate().map(|(index, variant)| {
+                            let target = DeleteTarget::Variant(variant.id.clone());
                             let selection = Selection::Library(variant.id.clone());
                             item(
                                 palette,
@@ -336,6 +337,14 @@ impl Desktop {
                                     },
                                 )),
                             )
+                            .child(
+                                control(("delete-version", index), language.text("Delete", "删除"))
+                                    .ghost()
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.plan_delete(target.clone(), window, cx)
+                                    })),
+                            )
                         })),
                 )
             })
@@ -346,6 +355,7 @@ impl Desktop {
                         .flex_col()
                         .child(subtle(palette, language.text("Tool folders", "工具目录")))
                         .children(group.entries.iter().enumerate().map(|(index, entry)| {
+                            let target = DeleteTarget::Source(entry.source.path.clone());
                             let selection = Selection::Source(entry.source.path.clone());
                             let source = entry.clone();
                             let title = if entry.source.readers.len() == 1 {
@@ -353,51 +363,67 @@ impl Desktop {
                             } else {
                                 language.text("Shared folder", "共享目录").to_owned()
                             };
-                            item(palette, title, display_path(&entry.source.path)).child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(tag(
-                                        palette,
-                                        entry_state(language, entry),
-                                        entry.issue.is_some(),
-                                    ))
-                                    .when(entry.source.target.is_some(), |row| {
-                                        row.child(
-                                            control(
-                                                ("source-read", index),
-                                                language.text("Read", "阅读"),
+                            item(palette, title, display_path(&entry.source.path))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(tag(
+                                            palette,
+                                            entry_state(language, entry),
+                                            entry.issue.is_some(),
+                                        ))
+                                        .when(entry.source.target.is_some(), |row| {
+                                            row.child(
+                                                control(
+                                                    ("source-read", index),
+                                                    language.text("Read", "阅读"),
+                                                )
+                                                .outline()
+                                                .disabled(self.busy)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.source_selected(
+                                                            selection.clone(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                )),
                                             )
-                                            .outline()
-                                            .disabled(self.busy)
-                                            .on_click(
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.source_selected(
-                                                        selection.clone(),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                }),
-                                            ),
-                                        )
-                                    })
-                                    .when(entry.adoptable(), |row| {
-                                        row.child(
-                                            control(
-                                                ("source-import", index),
-                                                language.text("Copy to library", "复制到库"),
+                                        })
+                                        .when(entry.adoptable(), |row| {
+                                            row.child(
+                                                control(
+                                                    ("source-import", index),
+                                                    language.text("Copy to library", "复制到库"),
+                                                )
+                                                .ghost()
+                                                .disabled(self.busy)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.import(source.clone(), window, cx)
+                                                    },
+                                                )),
                                             )
-                                            .ghost()
-                                            .disabled(self.busy)
-                                            .on_click(
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.import(source.clone(), window, cx)
-                                                }),
-                                            ),
+                                        }),
+                                )
+                                .when(entry.deletable(), |row| {
+                                    row.child(
+                                        control(
+                                            ("delete-source", index),
+                                            language.text("Delete", "删除"),
                                         )
-                                    }),
-                            )
+                                        .ghost()
+                                        .disabled(self.busy)
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.plan_delete(target.clone(), window, cx)
+                                            }),
+                                        ),
+                                    )
+                                })
                         })),
                 )
             })

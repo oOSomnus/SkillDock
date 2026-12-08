@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
+
 use gpui::prelude::FluentBuilder;
 use gpui_component::{Selectable, input::Input};
 use skilldock::{
     i18n::Language,
-    library::{Choice, LinkPlan, SkillGroup},
+    library::{Choice, DeletePlan, LinkPlan, SkillGroup},
 };
 
 use super::{
@@ -17,16 +19,21 @@ impl Desktop {
         let language = self.language;
         let palette = Palette::current(cx);
         let count = plan.checked.len();
-        let conflict_count = self
-            .snapshot
-            .groups
+        let included: BTreeSet<_> = plan
+            .entries
             .iter()
-            .filter(|group| group.conflict())
-            .count();
-        let title = if plan.first_run {
-            language.text("Migrate existing skills", "将现有技能迁入资料库")
-        } else if plan.group.is_some() {
+            .map(|entry| &entry.source.path)
+            .collect();
+        let review = self.snapshot.groups.iter().filter(|group| {
+            group
+                .entries
+                .iter()
+                .any(|entry| entry.adoptable() && !included.contains(&entry.source.path))
+        });
+        let title = if plan.group.is_some() {
             language.text("Choose sources to migrate", "选择要迁移的来源")
+        } else if plan.first_run {
+            language.text("Migrate existing skills", "将现有技能迁入资料库")
         } else {
             language.text("Migrate new skills", "迁移新发现的技能")
         };
@@ -37,7 +44,11 @@ impl Desktop {
                 .find(|group| &group.name == name)
         });
         let show_versions = versions.is_some_and(SkillGroup::conflict);
-        let skip_label = if plan.first_run {
+        let first_run = plan.first_run;
+        let back_to_batch = plan.back_to_batch;
+        let skip_label = if back_to_batch {
+            language.text("Back", "返回")
+        } else if first_run {
             language.text("Later", "稍后处理")
         } else {
             language.text("Cancel", "取消")
@@ -45,12 +56,6 @@ impl Desktop {
         page(palette, title,
             scroll("migration-scroll").flex().flex_col().gap_4()
                 .child(subtle(palette, language.text("Migration replaces the original entries with links. Restore the originals from migration history.", "迁移后，原位置会改为链接。可以在迁移记录中恢复原件。")))
-                .when(plan.group.is_none() && conflict_count > 0, |view| view.child(
-                    div().p_3().bg(color(palette.warning_surface)).rounded_md().text_color(color(palette.warning))
-                        .child(match language {
-                            Language::English => format!("Skipped {}. Open the affected skills to review them.", language.count(conflict_count, "name conflict", "name conflicts", "")),
-                            Language::Chinese => format!("{conflict_count} 个同名冲突已跳过。可从左侧技能列表打开并处理。"),
-                        })))
                 .when(plan.entries.is_empty(), |view| view.child(subtle(palette, language.text("No skills are ready for bulk migration.", "没有可批量迁移的技能。"))))
                 .when(show_versions, |view| view.child(div().flex().flex_col().gap_2()
                     .child(div().flex().items_center().gap_2()
@@ -94,11 +99,37 @@ impl Desktop {
                                     if let Panel::Migration(plan) = &mut this.panel { plan.set_checked(path.clone()); }
                                     cx.notify();
                                 }))))
-                }))),
+                })))
+                .when(plan.group.is_none(), |view| {
+                    let mut review = review.peekable();
+                    if review.peek().is_none() {
+                        return view;
+                    }
+                    view.child(div().flex().flex_col().gap_1()
+                        .child(section_text(language.text("Review separately", "单独处理")))
+                        .children(review.enumerate().map(|(index, group)| {
+                            let name = group.name.clone();
+                            let reason = if group.conflict() {
+                                language.text("Name conflict", "同名冲突")
+                            } else {
+                                language.text("Choose sources", "选择来源")
+                            };
+                            item(palette, name.clone(), reason.to_owned())
+                            .child(control(("review-migration", index), language.text("Review", "查看"))
+                                .outline().disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_migration(first_run, Some(name.clone()), true);
+                                    cx.notify();
+                                })))
+                        })))
+                }),
             div().flex().items_center().justify_end().gap_2()
                 .child(control("migration-skip", skip_label).ghost().disabled(self.busy)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if matches!(&this.panel, Panel::Migration(plan) if plan.first_run) {
+                        if back_to_batch {
+                            this.show_migration(first_run, None, false);
+                            cx.notify();
+                        } else if first_run {
                             this.skip_first_run(window, cx);
                         } else {
                             this.open_panel(Panel::Detail, window, cx);
@@ -109,6 +140,81 @@ impl Desktop {
                     Language::Chinese => format!("迁移 {count} 项"),
                 }, count == 0 || self.busy)
                     .on_click(cx.listener(|this, _, window, cx| this.run_migration(window, cx)))),
+        )
+    }
+
+    pub(super) fn delete_preview(&self, plan: &DeletePlan, cx: &Context<Self>) -> Div {
+        let palette = Palette::current(cx);
+        let language = self.language;
+        let explanation = if plan.is_variant() {
+            language.text(
+                "The library version and its listed links will be permanently deleted. Migration history retains any original backups.",
+                "此资料库版本及下列链接将被永久删除。已有的原件备份仍可从迁移记录恢复。",
+            )
+        } else if plan.is_link() {
+            language.text(
+                "The selected link will be permanently deleted. Its target stays in place.",
+                "所选链接将被永久删除。链接指向的内容会保留。",
+            )
+        } else {
+            language.text(
+                "The selected installation will be permanently deleted.",
+                "所选安装将被永久删除。",
+            )
+        };
+        page(
+            palette,
+            language.text("Delete skill", "删除技能"),
+            scroll("delete-preview")
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(subtle(palette, explanation))
+                .child(
+                    item(
+                        palette,
+                        plan.name.clone(),
+                        display_path(&plan.location.path),
+                    )
+                    .when(!plan.location.readers.is_empty(), |row| {
+                        row.child(subtle(
+                            palette,
+                            plan.location.readers.join(language.text(", ", "、")),
+                        ))
+                    }),
+                )
+                .when(!plan.links.is_empty(), |view| {
+                    view.child(section_text(language.text("Managed links", "托管链接")))
+                        .children(plan.links.iter().map(|link| {
+                            let readers = if link.readers.is_empty() {
+                                language.text("Managed link", "托管链接").to_owned()
+                            } else {
+                                link.readers.join(language.text(", ", "、"))
+                            };
+                            item(palette, readers, display_path(&link.path))
+                        }))
+                }),
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    control("cancel-delete", language.text("Cancel", "取消"))
+                        .ghost()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_panel(Panel::Detail, window, cx)
+                        })),
+                )
+                .child(
+                    control(
+                        "confirm-delete",
+                        language.text("Delete permanently", "永久删除"),
+                    )
+                    .danger()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.apply_delete(window, cx))),
+                ),
         )
     }
 
@@ -131,9 +237,8 @@ impl Desktop {
                             control("batch", language.text("Preview migration", "预览迁移"))
                                 .outline()
                                 .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_migration(false, None);
-                                    cx.notify();
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.review_pending(window, cx);
                                 })),
                         )
                         .child(
