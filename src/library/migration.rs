@@ -1,6 +1,11 @@
 use crate::i18n::{LocalizedContext, LocalizedText as Text};
 
-use std::{fs, os::unix::fs::symlink};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::ErrorKind,
+    os::unix::fs::symlink,
+};
 
 use anyhow::{Result, ensure};
 use rusqlite::params;
@@ -11,7 +16,7 @@ use crate::{
     package::{self, SKILL_FILE},
 };
 
-use super::{Choice, Entry, Library, Report, Variant, guard_root, outside_root, record_deployment};
+use super::{Choice, Entry, Library, Report, Variant, guard_root, record_deployment};
 
 impl Library {
     fn current_entry<'a>(&self, selection: &Entry, scan: &'a Scan) -> Result<&'a Installation> {
@@ -94,11 +99,30 @@ impl Library {
         package::sync_directory(staged.path())?;
         let stored = skills.join(&id);
         fs::rename(staged.path(), &stored)?;
-        package::sync_directory(&skills)?;
-        self.db.execute(
-            "INSERT INTO variants (id, name, origin) VALUES (?, ?, ?)",
-            params![id, source.name, bytes(&source.path)],
-        )?;
+        let register = (|| {
+            package::sync_directory(&skills)?;
+            self.db.execute(
+                "INSERT INTO variants (id, name, origin) VALUES (?, ?, ?)",
+                params![id, source.name, bytes(&source.path)],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(error) = register {
+            if let Err(cleanup) =
+                fs::remove_dir_all(&stored).and_then(|()| fs::File::open(&skills)?.sync_all())
+            {
+                return Err(error).with_localized(|| {
+                    Text::new(
+                        format!(
+                            "Could not remove the unregistered package at {}: {cleanup}",
+                            stored.display()
+                        ),
+                        format!("无法移除未登记的软件包 {}：{cleanup}", stored.display()),
+                    )
+                });
+            }
+            return Err(error);
+        }
         let variant = self.variant(id, source.name.clone(), source.path.clone());
         known.push(variant.clone());
         Ok(variant)
@@ -147,9 +171,10 @@ impl Library {
                 }),
             }
         }
-        // Replace link aliases first, so even a mixed success leaves the remaining names resolvable.
-        prepared.sort_by_key(|(entry, _)| entry.source.link.is_none());
-        for (entry, original) in prepared {
+        let order = migration_order(prepared.iter().map(|(entry, _)| *entry).collect());
+        let mut prepared: Vec<_> = prepared.into_iter().enumerate().collect();
+        prepared.sort_by_key(|(index, _)| order[*index]);
+        for (_, (entry, original)) in prepared {
             report.attempt(entry.source.path.clone(), || {
                 self.adopt(entry, selected.as_ref().unwrap_or(&original), &scan)
             });
@@ -184,9 +209,13 @@ impl Library {
         );
         let id = uuid::Uuid::new_v4().to_string();
         let backups = self.environment.data.join("backups");
-        let backup = backups.join(&id);
-        fs::create_dir(&backup)?;
-        let original = backup.join("entry");
+        let backup = tempfile::Builder::new()
+            .prefix(&id)
+            .rand_bytes(0)
+            .tempdir_in(&backups)?;
+        let original = backup
+            .path()
+            .join(source.path.file_name().expect("skill has a basename"));
         package::clone_entry(&source.path, &original)?;
         if source.link.is_none() {
             ensure!(
@@ -197,14 +226,13 @@ impl Library {
                 )
             );
         }
-        package::sync_directory(&backup)?;
+        package::sync_directory(backup.path())?;
         package::sync_directory(&backups)?;
         guard_root(&source.root, &source.path)?;
-        let outside = outside_root(&source.path, &scan.roots)?;
-        journal::change(
+        let result = journal::change(
             &mut self.db,
             &source.path,
-            &outside,
+            false,
             entry.stamp.clone(),
             |staged| Ok(symlink(target, staged)?),
             |tx, staged_old| {
@@ -226,7 +254,36 @@ impl Library {
                 )?;
                 record_deployment(tx, &source.path, &source.root, &variant.id, source.shape)
             },
-        )
+        );
+        match result {
+            Ok(()) => {
+                let _ = backup.keep();
+                Ok(())
+            }
+            Err(error) => {
+                let intact = identity(&source.path).is_ok_and(|stamp| stamp == entry.stamp)
+                    && match &source.link {
+                        Some(link) => {
+                            fs::read_link(&source.path).is_ok_and(|current| &current == link)
+                        }
+                        None => package::revision(&source.path, source.shape)
+                            .is_ok_and(|digest| Some(digest) == entry.digest),
+                    };
+                if intact {
+                    return Err(error);
+                }
+                let backup_path = backup.keep();
+                Err(error).with_localized(|| {
+                    Text::new(
+                        format!(
+                            "The original could not be verified. Its backup is at {}",
+                            backup_path.display()
+                        ),
+                        format!("无法确认原件，备份保留在 {}", backup_path.display()),
+                    )
+                })
+            }
+        }
     }
 
     pub fn restore(&mut self, id: &str) -> Result<()> {
@@ -240,30 +297,41 @@ impl Library {
             ))?;
         // Restore an alias only if its original destination still resolves. Its original directory
         // can be restored first when the two entries were migrated together.
-        let backup = self
-            .environment
-            .data
-            .join("backups")
-            .join(&entry.id)
-            .join("entry");
+        let backup = self.environment.data.join("backups").join(&entry.id);
+        let named_backup = backup.join(entry.path.file_name().expect("skill has a basename"));
+        let backup = match fs::symlink_metadata(&named_backup) {
+            Err(error) if error.kind() == ErrorKind::NotFound => backup.join("entry"),
+            _ => named_backup,
+        };
         if let Ok(link) = fs::read_link(&backup) {
-            let original_target = entry
-                .path
-                .parent()
-                .localized(Text::new(
-                    "The original path has no parent directory",
-                    "缺少原目录",
-                ))?
-                .join(link);
+            let parent = entry.path.parent().localized(Text::new(
+                "The original path has no parent directory",
+                "缺少原目录",
+            ))?;
             ensure!(
-                original_target.exists(),
+                parent.join(&link).exists(),
                 Text::new(
                     "Restore the original link target first",
                     "原链接的目标仍不可用，请先恢复原目标"
                 )
             );
+            package::resolve_link(parent, &link, |part| part != entry.path).localized(
+                Text::new(
+                    "Could not restore a link that would resolve through itself",
+                    "无法恢复指向自身的链接",
+                ),
+            )?;
         }
         let scan = self.scan()?;
+        ensure!(
+            scan.roots
+                .iter()
+                .any(|root| root.path == entry.root && !root.blocked),
+            Text::new(
+                "The original skills directory changed or is unavailable",
+                "原技能目录已更改或不可用"
+            )
+        );
         let stamp = identity(&entry.path)?;
         if stamp.is_some() {
             let deployment = self
@@ -277,11 +345,10 @@ impl Library {
             self.check_managed(&entry.path, &deployment.variant, deployment.shape)?;
         }
         guard_root(&entry.root, &entry.path)?;
-        let outside = outside_root(&entry.path, &scan.roots)?;
         journal::change(
             &mut self.db,
             &entry.path,
-            &outside,
+            true,
             stamp,
             |staged| package::clone_entry(&backup, staged),
             |tx, _| {
@@ -294,4 +361,58 @@ impl Library {
             },
         )
     }
+}
+
+fn migration_order(entries: Vec<&Entry>) -> Vec<usize> {
+    let aliases: BTreeMap<_, _> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.source.link.is_some())
+        .map(|(index, entry)| (entry.source.path.as_path(), index))
+        .collect();
+    let mut dependencies = vec![BTreeSet::new(); entries.len()];
+    let mut incoming = vec![0; entries.len()];
+    for (&path, &index) in &aliases {
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let link = entries[index]
+            .source
+            .link
+            .as_ref()
+            .expect("alias has a link");
+        let _ = package::resolve_link(parent, link, |part| {
+            if let Some(&referent) = aliases.get(part)
+                && referent != index
+                && dependencies[index].insert(referent)
+            {
+                incoming[referent] += 1;
+            }
+            true
+        });
+    }
+    let mut ready: BTreeSet<_> = aliases
+        .values()
+        .copied()
+        .filter(|&index| incoming[index] == 0)
+        .collect();
+    let mut order = vec![usize::MAX; entries.len()];
+    let mut next = 0;
+    while let Some(index) = ready.pop_first() {
+        order[index] = next;
+        next += 1;
+        for &referent in &dependencies[index] {
+            incoming[referent] -= 1;
+            if incoming[referent] == 0 {
+                ready.insert(referent);
+            }
+        }
+    }
+    // A source changed during ordering can invalidate the graph. Adoption still rechecks it.
+    for (index, entry) in entries.iter().enumerate() {
+        if order[index] == usize::MAX {
+            order[index] = next + index + entries.len() * usize::from(entry.source.link.is_none());
+        }
+    }
+    order
 }

@@ -12,7 +12,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    discovery::{self, CustomRoot, Diagnostic, Environment, Installation, Root, Scan, Shape},
+    discovery::{self, CustomRoot, Diagnostic, Environment, Installation, Scan, Shape},
     i18n::Language,
     journal::{self, bytes, identity},
     package::{self, SKILL_FILE},
@@ -62,6 +62,7 @@ pub struct Entry {
     pub owned_by: Option<String>,
     pub issue: Option<Text>,
     stamp: Option<String>,
+    deployed_shape: Option<Shape>,
 }
 
 impl Entry {
@@ -285,7 +286,7 @@ impl Library {
             "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;",
         )?;
         db.execute_batch(SCHEMA)?;
-        db.execute_batch(journal::SCHEMA)?;
+        journal::initialize(&db)?;
         for folder in ["skills", "backups"] {
             fs::create_dir_all(environment.data.join(folder))?;
         }
@@ -375,6 +376,10 @@ impl Library {
                 "请选择一个可读取的技能目录"
             )
         );
+        fs::read_dir(&path).localized(Text::new(
+            "Could not list the skills directory",
+            "无法读取技能目录内容",
+        ))?;
         ensure!(
             !path.starts_with(&self.environment.data) && !self.environment.data.starts_with(&path),
             Text::new(
@@ -459,14 +464,17 @@ impl Library {
         let mut digests = BTreeMap::new();
         for source in &scan.installations {
             let stamp = identity(&source.path).unwrap_or_default();
-            let owned_by = deployed.get(source.path.as_path()).and_then(|deployment| {
+            let deployment = deployed.get(source.path.as_path()).filter(|deployment| {
                 if deployment.root != source.root {
-                    return None;
+                    return false;
                 }
-                let variant = named.get(deployment.variant.as_str())?;
-                let expected = variant.link_target(deployment.shape);
-                (source.link.as_deref() == Some(expected)).then(|| variant.id.clone())
+                named
+                    .get(deployment.variant.as_str())
+                    .is_some_and(|variant| {
+                        source.link.as_deref() == Some(variant.link_target(deployment.shape))
+                    })
             });
+            let owned_by = deployment.map(|deployment| deployment.variant.clone());
             let mut issue = source.warning.clone();
             let digest = source.target.as_ref().and_then(|target| {
                 match digests.entry(target.clone()).or_insert_with(|| {
@@ -497,6 +505,7 @@ impl Library {
                     owned_by,
                     issue,
                     stamp,
+                    deployed_shape: deployment.map(|deployment| deployment.shape),
                 });
         }
         for variant in variants {
@@ -664,16 +673,12 @@ impl Library {
             )
         );
         let stamp = identity(&actual)?;
-        let outside = pack.parent().localized(Text::new(
-            "The library entry has no parent directory",
-            "缺少资料库上级目录",
-        ))?;
         let permission_bits = fs::metadata(&actual)?.mode() & 0o777;
         ensure_unchanged_document(&actual, revision)?;
         journal::change(
             &mut self.db,
             &actual,
-            outside,
+            false,
             stamp,
             |staged| {
                 let mut output = File::options().write(true).create_new(true).open(staged)?;
@@ -730,24 +735,11 @@ fn guard_root(root: &Path, destination: &Path) -> Result<()> {
         "缺少目标父目录",
     ))?;
     ensure!(
-        parent.starts_with(root) && parent.canonicalize()? == parent,
+        parent.starts_with(root),
         Text::new(
             "The destination directory moved or its link changed",
             "目标目录已移动或链接发生变化"
         )
     );
     Ok(())
-}
-
-fn outside_root(path: &Path, roots: &[Root]) -> Result<PathBuf> {
-    roots
-        .iter()
-        .filter(|root| path.starts_with(&root.path))
-        .min_by_key(|root| root.path.components().count())
-        .and_then(|root| root.path.parent())
-        .map(Path::to_owned)
-        .localized(Text::new(
-            "Could not find a staging location outside the skills directory",
-            "找不到技能目录以外的暂存位置",
-        ))
 }

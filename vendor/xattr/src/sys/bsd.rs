@@ -90,10 +90,12 @@ impl Clone for XAttrs {
         self.offset = other.offset;
 
         let mut data = mem::replace(&mut self.user_attrs, Box::new([])).into_vec();
+        data.clear();
         data.extend(other.user_attrs.iter().cloned());
         self.user_attrs = data.into_boxed_slice();
 
         data = mem::replace(&mut self.system_attrs, Box::new([])).into_vec();
+        data.clear();
         data.extend(other.system_attrs.iter().cloned());
         self.system_attrs = data.into_boxed_slice();
     }
@@ -110,26 +112,16 @@ impl Iterator for XAttrs {
             return None;
         }
 
-        let data = if self.offset < self.system_attrs.len() {
-            &self.system_attrs[self.offset..]
+        let (data, namespace) = if self.offset < self.system_attrs.len() {
+            (&self.system_attrs[self.offset..], EXTATTR_NAMESPACE_SYSTEM)
         } else {
-            &self.user_attrs[self.offset - self.system_attrs.len()..]
+            (&self.user_attrs[self.offset - self.system_attrs.len()..], EXTATTR_NAMESPACE_USER)
         };
 
         let siz = data[0] as usize;
 
         self.offset += siz + 1;
-        if self.offset < self.system_attrs.len() {
-            Some(prefix_namespace(
-                OsStr::from_bytes(&data[1..siz + 1]),
-                EXTATTR_NAMESPACE_SYSTEM,
-            ))
-        } else {
-            Some(prefix_namespace(
-                OsStr::from_bytes(&data[1..siz + 1]),
-                EXTATTR_NAMESPACE_USER,
-            ))
-        }
+        Some(prefix_namespace(OsStr::from_bytes(&data[1..siz + 1]), namespace))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

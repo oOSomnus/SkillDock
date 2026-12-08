@@ -681,7 +681,7 @@ fn issue(palette: &Palette, language: Language, diagnostic: &Diagnostic) -> Div 
                 .child(diagnostic.message.get(language).to_owned()),
         )
         .when(!diagnostic.path.as_os_str().is_empty(), |row| {
-            row.child(path_text(palette, display_path(&diagnostic.path)).w_full())
+            row.child(path_text(palette, diagnostic.path.display().to_string()).w_full())
         })
 }
 

@@ -1,27 +1,51 @@
 use crate::i18n::{LocalizedContext, LocalizedText as Text};
 
 use std::{
+    ffi::OsString,
     fs,
     io::ErrorKind,
+    os::fd::{AsRawFd, OwnedFd},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, Transaction, params};
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::fs::{
+    AtFlags, CWD, Mode, OFlags, RenameFlags, fstat, mkdirat, openat, renameat_with, statat,
+    unlinkat,
+};
+use rustix::io::Errno;
 
 use crate::package::sync_directory;
 
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS journal (
         id INTEGER PRIMARY KEY, path BLOB UNIQUE NOT NULL, staging BLOB NOT NULL,
-        old_entry TEXT, new_entry TEXT, committed INTEGER NOT NULL DEFAULT 0
+        old_entry TEXT, new_entry TEXT, committed INTEGER NOT NULL DEFAULT 0,
+        entry_name BLOB
+    );
+    CREATE TABLE IF NOT EXISTS staging_cleanup (
+        staging BLOB PRIMARY KEY NOT NULL, path BLOB NOT NULL
     );
 ";
+
+pub(crate) fn initialize(db: &Connection) -> Result<()> {
+    db.execute_batch(SCHEMA)?;
+    let has_name = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal') WHERE name = 'entry_name')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_name {
+        db.execute("ALTER TABLE journal ADD COLUMN entry_name BLOB", [])?;
+    }
+    Ok(())
+}
 
 pub(crate) fn bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
@@ -39,6 +63,88 @@ pub(crate) fn identity(path: &Path) -> Result<Option<String>> {
     }
 }
 
+const DIRECTORY: OFlags = OFlags::PATH
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+struct CreatedDirectory {
+    parent: Arc<OwnedFd>,
+    name: OsString,
+    device: u64,
+    inode: u64,
+}
+
+#[derive(Default)]
+struct CreatedDirectories(Vec<CreatedDirectory>);
+
+impl Drop for CreatedDirectories {
+    fn drop(&mut self) {
+        for directory in self.0.iter().rev() {
+            if statat(
+                &*directory.parent,
+                &directory.name,
+                AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .is_ok_and(|stat| (stat.st_dev, stat.st_ino) == (directory.device, directory.inode))
+            {
+                let _ = unlinkat(&*directory.parent, &directory.name, AtFlags::REMOVEDIR);
+            }
+        }
+    }
+}
+
+fn destination_parent(
+    parent: &Path,
+    create: bool,
+    created: &mut CreatedDirectories,
+) -> Result<Arc<OwnedFd>> {
+    if !parent.is_absolute() {
+        bail!(Text::new("Invalid destination directory", "目标目录无效"));
+    }
+    let mut dir = Arc::new(openat(CWD, "/", DIRECTORY, Mode::empty())?);
+    for component in parent.components() {
+        let name = match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => name,
+            _ => bail!(Text::new("Invalid destination directory", "目标目录无效")),
+        };
+        let next = match openat(&*dir, name, DIRECTORY, Mode::empty()) {
+            Err(Errno::NOENT) if create => {
+                mkdirat(&*dir, name, Mode::from_bits_truncate(0o777))?;
+                let stat = statat(&*dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                created.0.push(CreatedDirectory {
+                    parent: dir.clone(),
+                    name: name.to_owned(),
+                    device: stat.st_dev,
+                    inode: stat.st_ino,
+                });
+                let child = openat(&*dir, name, DIRECTORY, Mode::empty())?;
+                let opened = fstat(&child)?;
+                if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
+                    bail!(Text::new(
+                        "The destination directory changed",
+                        "目标目录已更改"
+                    ));
+                }
+                sync_directory(&directory_handle(&dir))?;
+                child
+            }
+            next => next.localized(Text::new(
+                "Could not open the destination directory without following links",
+                "无法在不跟随链接的情况下打开目标目录",
+            ))?,
+        };
+        dir = Arc::new(next);
+    }
+    Ok(dir)
+}
+
+fn directory_handle(dir: &OwnedFd) -> PathBuf {
+    // Keep path-based filesystem operations under the directory opened without symlinks.
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
 struct Change {
     id: i64,
     path: PathBuf,
@@ -46,76 +152,112 @@ struct Change {
     old: Option<String>,
     new: Option<String>,
     committed: bool,
+    entry_name: PathBuf,
 }
 
 impl Change {
-    fn entry(&self) -> PathBuf {
-        self.staging.join("entry")
-    }
-
-    fn verify(&self, before: bool) -> Result<bool> {
+    fn verify(&self, live_path: &Path, staged_path: &Path, before: bool) -> Result<bool> {
         let (live, staged) = if before {
             (&self.old, &self.new)
         } else {
             (&self.new, &self.old)
         };
-        Ok(identity(&self.path)? == *live && identity(&self.entry())? == *staged)
+        Ok(identity(live_path)? == *live && identity(staged_path)? == *staged)
     }
 
-    fn exchange(&self, forward: bool) -> Result<()> {
-        let entry = self.entry();
+    fn exchange(&self, live: &Path, entry: &Path, forward: bool) -> Result<()> {
         let (old, new) = if forward {
             (&self.old, &self.new)
         } else {
             (&self.new, &self.old)
         };
         match (old.is_some(), new.is_some()) {
-            (true, true) => renameat_with(CWD, &self.path, CWD, &entry, RenameFlags::EXCHANGE)?,
-            (true, false) => renameat_with(CWD, &self.path, CWD, &entry, RenameFlags::NOREPLACE)?,
-            (false, true) => renameat_with(CWD, &entry, CWD, &self.path, RenameFlags::NOREPLACE)?,
+            (true, true) => renameat_with(CWD, live, CWD, entry, RenameFlags::EXCHANGE)?,
+            (true, false) => renameat_with(CWD, live, CWD, entry, RenameFlags::NOREPLACE)?,
+            (false, true) => renameat_with(CWD, entry, CWD, live, RenameFlags::NOREPLACE)?,
             (false, false) => bail!(Text::new(
                 "There are no files to change",
                 "没有需要变更的文件"
             )),
         };
-        sync_directory(self.path.parent().localized(Text::new(
-            "The destination has no parent directory",
-            "缺少目标父目录",
-        ))?)?;
-        sync_directory(&self.staging)?;
+        sync_directory(live.parent().expect("destination has a parent"))?;
+        sync_directory(entry.parent().expect("staged entry has a parent"))?;
         Ok(())
     }
 
-    fn clean(self, db: &Connection) -> Result<()> {
-        if !self.committed && !self.verify(true)? {
-            if self.verify(false)? {
-                self.exchange(false)?;
-            } else if identity(&self.entry())? != self.new {
-                bail!(Text::new(
-                    format!(
-                        "The path changed outside SkillDock. The original is staged at {}",
-                        self.staging.display()
-                    ),
-                    format!("路径发生外部变更，原件暂存于 {}", self.staging.display()),
-                ));
+    fn clean(&self, db: &Connection, live: &Path, staging: &Path) -> Result<()> {
+        let staged = staging.join(&self.entry_name);
+        if !self.committed {
+            if identity(staging)?.is_some() {
+                if identity(&staged)? != self.new {
+                    if !self.verify(live, &staged, false)? {
+                        return Err(self.conflict(&staged)?.into());
+                    }
+                    self.exchange(live, &staged, false)?;
+                    if identity(&staged)? != self.new {
+                        return Err(self.conflict(&staged)?.into());
+                    }
+                }
+                sync_directory(live.parent().expect("destination has a parent"))?;
+                sync_directory(staging)?;
+            } else if identity(live)? != self.old {
+                return Err(self.conflict(&staged)?.into());
             }
         }
-        match fs::remove_dir_all(&self.staging) {
-            Ok(()) => sync_directory(self.staging.parent().localized(Text::new(
-                "The staging directory has no parent",
-                "缺少暂存父目录",
-            ))?)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        db.execute("DELETE FROM journal WHERE id = ?", [self.id])?;
-        Ok(())
+        // Once the exchange is settled, a failed deletion must not lock the live path.
+        let tx = db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO staging_cleanup (staging, path) VALUES (?, ?)",
+            params![bytes(&self.staging), bytes(&self.path)],
+        )?;
+        tx.execute("DELETE FROM journal WHERE id = ?", [self.id])?;
+        tx.commit()?;
+        clean_staging(db, &self.staging, staging)
     }
+
+    fn conflict(&self, staged: &Path) -> Result<Text> {
+        let location = self.staging.display();
+        Ok(if self.old.is_none() {
+            Text::new(
+                format!(
+                    "The destination changed while creating the skill. Check staging at {location}"
+                ),
+                format!("创建技能期间目标已更改，请检查暂存目录 {location}"),
+            )
+        } else if identity(staged)? == self.old {
+            Text::new(
+                format!("The path changed outside SkillDock. The original is staged at {location}"),
+                format!("路径发生外部变更，原件暂存于 {location}"),
+            )
+        } else {
+            Text::new(
+                format!("The path changed outside SkillDock. Check staging at {location}"),
+                format!("路径发生外部变更，请检查暂存目录 {location}"),
+            )
+        })
+    }
+}
+
+fn clean_staging(db: &Connection, key: &Path, staging: &Path) -> Result<()> {
+    match fs::remove_dir_all(staging) {
+        Ok(()) => sync_directory(staging.parent().expect("staging has a parent"))?,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = staging.parent().filter(|parent| parent.is_dir()) {
+                sync_directory(parent)?;
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    db.execute(
+        "DELETE FROM staging_cleanup WHERE staging = ?",
+        [bytes(key)],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn recover(db: &Connection) -> Result<Vec<(PathBuf, Text)>> {
     let mut query = db.prepare(
-        "SELECT id, path, staging, old_entry, new_entry, committed FROM journal ORDER BY id",
+        "SELECT id, path, staging, old_entry, new_entry, committed, entry_name FROM journal ORDER BY id",
     )?;
     let changes = query
         .query_map([], |row| {
@@ -126,15 +268,66 @@ pub(crate) fn recover(db: &Connection) -> Result<Vec<(PathBuf, Text)>> {
                 old: row.get(3)?,
                 new: row.get(4)?,
                 committed: row.get(5)?,
+                entry_name: row
+                    .get::<_, Option<Vec<u8>>>(6)?
+                    .map_or_else(|| PathBuf::from("entry"), path),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(query);
     let mut failures = Vec::new();
+    let pending = {
+        let mut query = db.prepare("SELECT staging, path FROM staging_cleanup")?;
+        query
+            .query_map([], |row| Ok((path(row.get(0)?), path(row.get(1)?))))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (staging, destination) in pending {
+        let cleanup = (|| {
+            let parent = staging.parent().expect("staging has a parent");
+            let handle = match destination_parent(parent, false, &mut CreatedDirectories::default())
+            {
+                Ok(handle) => handle,
+                Err(error)
+                    if error
+                        .chain()
+                        .any(|cause| cause.downcast_ref::<Errno>() == Some(&Errno::NOENT)) =>
+                {
+                    db.execute(
+                        "DELETE FROM staging_cleanup WHERE staging = ?",
+                        [bytes(&staging)],
+                    )?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let anchored =
+                directory_handle(&handle).join(staging.file_name().expect("staging has a name"));
+            clean_staging(db, &staging, &anchored)
+        })();
+        if let Err(error) = cleanup {
+            failures.push((destination, Text::from_error(&error)));
+        }
+    }
     for change in changes {
-        let path = change.path.clone();
-        if let Err(error) = change.clean(db) {
-            failures.push((path, Text::from_error(&error)));
+        let cleanup = (|| {
+            let mut created = CreatedDirectories::default();
+            let parent = change.path.parent().expect("destination has a parent");
+            let handle = destination_parent(parent, false, &mut created)?;
+            let live = directory_handle(&handle)
+                .join(change.path.file_name().expect("destination has a name"));
+            let stage_parent = change.staging.parent().expect("staging has a parent");
+            let stage_handle = if stage_parent == parent {
+                handle
+            } else {
+                destination_parent(stage_parent, false, &mut created)?
+            };
+            let stage = directory_handle(&stage_handle)
+                .join(change.staging.file_name().expect("staging has a name"));
+            change.clean(db, &live, &stage)
+        })();
+        if let Err(error) = cleanup {
+            failures.push((change.path, Text::from_error(&error)));
         }
     }
     Ok(failures)
@@ -143,52 +336,62 @@ pub(crate) fn recover(db: &Connection) -> Result<Vec<(PathBuf, Text)>> {
 pub(crate) fn change(
     db: &mut Connection,
     destination: &Path,
-    outside_root: &Path,
+    create_parent: bool,
     old: Option<String>,
     prepare: impl FnOnce(&Path) -> Result<()>,
     record: impl FnOnce(&Transaction<'_>, &Path) -> Result<()>,
 ) -> Result<()> {
+    let parent = destination.parent().localized(Text::new(
+        "The destination has no parent directory",
+        "缺少目标父目录",
+    ))?;
+    let name = destination
+        .file_name()
+        .localized(Text::new("The destination has no name", "缺少目标名称"))?;
+    let mut created = CreatedDirectories::default();
+    let handle = destination_parent(parent, create_parent, &mut created)?;
+    let anchored_parent = directory_handle(&handle);
+    let live = anchored_parent.join(name);
     let stage = tempfile::Builder::new()
         .prefix(".skilldock-")
-        .tempdir_in(outside_root)?;
-    let entry = stage.path().join("entry");
+        .tempdir_in(&anchored_parent)?;
+    let entry = stage.path().join(name);
     prepare(&entry)?;
     sync_directory(stage.path())?;
-    sync_directory(outside_root)?;
+    sync_directory(&anchored_parent)?;
     let new = identity(&entry)?;
+    let staging = parent.join(stage.path().file_name().expect("tempdir has a name"));
     // Record the inode on each side. It works for files, directories and even dangling links.
     db.execute(
-        "INSERT INTO journal (path, staging, old_entry, new_entry) VALUES (?, ?, ?, ?)",
-        params![bytes(destination), bytes(stage.path()), old, new],
+        "INSERT INTO journal (path, staging, old_entry, new_entry, entry_name) VALUES (?, ?, ?, ?, ?)",
+        params![bytes(destination), bytes(&staging), old, new, name.as_bytes()],
     )?;
+    let active_stage = stage.keep();
     let mut change = Change {
         id: db.last_insert_rowid(),
         path: destination.to_owned(),
-        staging: stage.keep(),
+        staging,
         old,
         new,
         committed: false,
+        entry_name: name.into(),
     };
     let result = (|| {
-        if !change.verify(true)? {
+        if !change.verify(&live, &entry, true)? {
             bail!(Text::new(
                 "The destination changed after the preview. Rescan and try again.",
                 "目标在预览之后发生变化，请刷新"
             ));
         }
-        change.exchange(true)?;
-        if !change.verify(false)? {
+        change.exchange(&live, &entry, true)?;
+        if !change.verify(&live, &entry, false)? {
             // If an outside writer won the race, return its entry to the live path.
-            if identity(destination)? == change.new
-                && identity(&change.entry())?.is_some()
-                && change.old.is_some()
+            if identity(&live)? == change.new && identity(&entry)?.is_some() && change.old.is_some()
             {
-                change.exchange(false)?;
-                change.old = identity(destination)?;
-                db.execute(
-                    "UPDATE journal SET old_entry = ? WHERE id = ?",
-                    params![change.old, change.id],
-                )?;
+                change.exchange(&live, &entry, false)?;
+                if identity(&entry)? != change.new {
+                    return Err(change.conflict(&entry)?.into());
+                }
             }
             bail!(Text::new(
                 "The destination changed while it was being written. Rescan and try again.",
@@ -196,13 +399,14 @@ pub(crate) fn change(
             ));
         }
         let tx = db.transaction()?;
-        record(&tx, &change.entry())?;
+        record(&tx, &entry)?;
         tx.execute("UPDATE journal SET committed = 1 WHERE id = ?", [change.id])?;
         tx.commit()?;
         change.committed = true;
+        created.0.clear();
         Ok(())
     })();
-    let recovery = change.clean(db);
+    let recovery = change.clean(db, &live, &active_stage);
     match (result, recovery) {
         (Ok(()), _) => Ok(()), // A committed operation can clean its private staging directory on the next scan.
         (Err(error), Ok(())) => Err(error),
@@ -219,6 +423,98 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn pending_cleanup_can_resume_without_blocking_the_destination() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join("skill");
+        let staging = root.path().join(".stage");
+        fs::write(&destination, "restored")?;
+        // A file at the cleanup location makes remove_dir_all fail deterministically.
+        fs::write(&staging, "unavailable staging directory")?;
+        let mut db = Connection::open_in_memory()?;
+        initialize(&db)?;
+        db.execute(
+            "INSERT INTO staging_cleanup (staging, path) VALUES (?, ?)",
+            params![bytes(&staging), bytes(&destination)],
+        )?;
+        assert_eq!(recover(&db)?.len(), 1);
+        change(
+            &mut db,
+            &destination,
+            false,
+            identity(&destination)?,
+            |staged| Ok(fs::write(staged, "next change")?),
+            |_, _| Ok(()),
+        )?;
+        assert_eq!(fs::read_to_string(&destination)?, "next change");
+        fs::remove_file(&staging)?;
+        assert!(recover(&db)?.is_empty());
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM staging_cleanup", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_conflict_keeps_the_unexpected_displaced_entry() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let live = root.path().join("skill");
+        let staging = root.path().join(".stage");
+        let staged = staging.join("skill");
+        fs::create_dir(&staging)?;
+        fs::write(&live, "restored original")?;
+        fs::write(&staged, "other writer's entry")?;
+        let db = Connection::open_in_memory()?;
+        initialize(&db)?;
+        let change = Change {
+            id: 1,
+            path: live.clone(),
+            staging: staging.clone(),
+            old: identity(&live)?,
+            new: Some("a different prepared inode".into()),
+            committed: false,
+            entry_name: "skill".into(),
+        };
+        let error = change.clean(&db, &live, &staging).unwrap_err().to_string();
+        assert!(error.contains("Check staging"));
+        assert!(!error.contains("original is staged"));
+        assert_eq!(fs::read_to_string(&staged)?, "other writer's entry");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_components_are_removed_on_failure_and_never_created_through_a_link() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let mut db = Connection::open_in_memory()?;
+        initialize(&db)?;
+        let destination = root.path().join("parent/skills/review");
+        let result = change(
+            &mut db,
+            &destination,
+            true,
+            None,
+            |staged| Ok(fs::write(staged, "test package")?),
+            |_, _| bail!("simulated database failure"),
+        );
+        assert!(result.is_err());
+        assert!(!root.path().join("parent").exists());
+        symlink(other.path(), root.path().join("parent"))?;
+        let result = change(
+            &mut db,
+            &destination,
+            true,
+            None,
+            |staged| Ok(fs::write(staged, "test package")?),
+            |_, _| Ok(()),
+        );
+        assert!(result.is_err());
+        assert!(fs::read_dir(other.path())?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn resumes_an_interrupted_exchange_without_losing_the_original() -> Result<()> {
         let root = tempfile::tempdir()?;
         let destination = root.path().join("skill");
@@ -227,8 +523,13 @@ mod tests {
         fs::write(destination.join("SKILL.md"), "original package")?;
         fs::create_dir(&staging)?;
         symlink(root.path().join("stored"), staging.join("entry"))?;
-        let mut connection = Connection::open(root.path().join("journal.sqlite3"))?;
-        connection.execute_batch(SCHEMA)?;
+        let connection = Connection::open(root.path().join("journal.sqlite3"))?;
+        connection.execute_batch(
+            "CREATE TABLE journal (
+            id INTEGER PRIMARY KEY, path BLOB UNIQUE NOT NULL, staging BLOB NOT NULL,
+            old_entry TEXT, new_entry TEXT, committed INTEGER NOT NULL DEFAULT 0
+        );",
+        )?;
         let old = identity(&destination)?;
         let new = identity(&staging.join("entry"))?;
         let change = Change {
@@ -238,6 +539,7 @@ mod tests {
             old,
             new,
             committed: false,
+            entry_name: "entry".into(),
         };
         connection.execute(
             "INSERT INTO journal (id, path, staging, old_entry, new_entry) VALUES (?, ?, ?, ?, ?)",
@@ -249,11 +551,12 @@ mod tests {
                 change.new
             ],
         )?;
-        change.exchange(true)?;
+        change.exchange(&destination, &staging.join("entry"), true)?;
         assert!(destination.is_symlink());
         drop(connection);
 
-        connection = Connection::open(root.path().join("journal.sqlite3"))?;
+        let connection = Connection::open(root.path().join("journal.sqlite3"))?;
+        initialize(&connection)?;
         assert!(recover(&connection)?.is_empty());
         assert_eq!(
             fs::read_to_string(destination.join("SKILL.md"))?,
@@ -274,7 +577,7 @@ mod tests {
         let result = change(
             &mut db,
             &original,
-            root.path(),
+            false,
             identity(&original)?,
             |staged| Ok(symlink("dest", staged)?),
             |_, _| bail!("simulated database failure"),

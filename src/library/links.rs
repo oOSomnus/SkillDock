@@ -15,7 +15,7 @@ use crate::{
     journal::{self, bytes, identity},
 };
 
-use super::{Entry, Library, Report, Snapshot, guard_root, outside_root, record_deployment};
+use super::{Entry, Library, Report, Snapshot, guard_root, record_deployment};
 
 #[derive(Clone, Debug)]
 pub struct LinkChange {
@@ -66,6 +66,14 @@ impl Library {
                 "目标技能目录已更改",
             ))?;
         ensure!(
+            !root.blocked,
+            Text::new(
+                "The destination skills directory is unavailable",
+                "目标技能目录不可用"
+            )
+        );
+        guard_root(&change.root, &change.path)?;
+        ensure!(
             identity(&change.path)? == change.stamp,
             Text::new(
                 "The destination changed after the preview. Rescan and try again.",
@@ -88,20 +96,55 @@ impl Library {
             .transpose()?;
         if let Some(next) = &next {
             ensure!(
+                !root.reserves(&change.path),
+                Text::new(
+                    "Claude Code reserves this destination",
+                    "Claude Code 保留了此目标位置"
+                )
+            );
+            ensure!(
                 next.digest.is_some(),
                 Text::new(
                     "The library skill is damaged or unreadable",
                     "资料库技能已损坏或无法读取"
                 )
             );
-            fs::create_dir_all(&root.path)?;
+            let deployments = self.deployments()?;
+            let depth = change
+                .path
+                .strip_prefix(&root.path)
+                .expect("validated skills directory")
+                .components()
+                .count();
+            let readers = root.readers_for(change.shape, depth);
+            for source in scan.installations.iter().filter(|source| {
+                source.name == next.name
+                    && source.target.is_some()
+                    && source.readers.iter().any(|reader| readers.contains(reader))
+            }) {
+                let managed = deployments.iter().any(|record| {
+                    record.path == source.path
+                        && record.root == source.root
+                        && self
+                            .check_managed(&source.path, &record.variant, record.shape)
+                            .is_ok()
+                });
+                ensure!(
+                    managed,
+                    Text::new(
+                        format!(
+                            "An external skill with this name is installed at {}. Resolve its source first.",
+                            source.path.display()
+                        ),
+                        format!("{} 已有外部同名技能，请先解决来源。", source.path.display()),
+                    )
+                );
+            }
         }
-        guard_root(&change.root, &change.path)?;
-        let outside = outside_root(&change.path, &scan.roots)?;
         journal::change(
             &mut self.db,
             &change.path,
-            &outside,
+            next.is_some(),
             change.stamp.clone(),
             |staged| {
                 if let Some(next) = &next {
@@ -247,6 +290,16 @@ impl Snapshot {
                 continue;
             };
             let path = root.path.join(&variant.name);
+            if root.reserves(&path) {
+                plan.notes.push(Diagnostic {
+                    path,
+                    message: Text::new(
+                        "Claude Code reserves this destination",
+                        "Claude Code 保留了此目标位置",
+                    ),
+                });
+                continue;
+            }
             match identity(&path) {
                 Ok(None) => {
                     changes.insert(
@@ -306,7 +359,7 @@ fn change_for_entry(entry: &Entry, next: Option<String>) -> LinkChange {
         root: entry.source.root.clone(),
         previous: entry.owned_by.clone(),
         next,
-        shape: entry.source.shape,
+        shape: entry.deployed_shape.unwrap_or(entry.source.shape),
         stamp: entry.stamp.clone(),
     }
 }

@@ -154,6 +154,15 @@ fn visit_pack(root: &Path, path: &Path, hasher: &mut blake3::Hasher) -> Result<(
             || !path
                 .canonicalize()
                 .is_ok_and(|actual| actual.starts_with(root))
+            || !resolve_link(
+                path.parent().expect("package link has a parent"),
+                &link,
+                |part| {
+                    // Allow ../<this package>/... without visiting any other entry in its parent.
+                    part.starts_with(root) || root.parent() == Some(part)
+                },
+            )
+            .is_ok_and(|actual| actual.starts_with(root))
         {
             bail!(Text::new(
                 format!(
@@ -174,6 +183,52 @@ fn visit_pack(root: &Path, path: &Path, hasher: &mut blake3::Hasher) -> Result<(
         ));
     }
     Ok(())
+}
+
+pub(crate) fn resolve_link(
+    base: &Path,
+    link: &Path,
+    mut allow: impl FnMut(&Path) -> bool,
+) -> std::io::Result<PathBuf> {
+    fn walk(
+        current: &mut PathBuf,
+        path: &Path,
+        remaining_links: &mut usize,
+        allow: &mut impl FnMut(&Path) -> bool,
+    ) -> std::io::Result<()> {
+        use std::{io, path::Component};
+        for component in path.components() {
+            match component {
+                Component::RootDir => *current = PathBuf::from("/"),
+                Component::ParentDir => {
+                    current.pop();
+                }
+                Component::Normal(name) => current.push(name),
+                _ => continue,
+            }
+            if !allow(current) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "link crosses a forbidden path",
+                ));
+            }
+            if matches!(component, Component::Normal(_))
+                && fs::symlink_metadata(&current)?.is_symlink()
+            {
+                *remaining_links = remaining_links
+                    .checked_sub(1)
+                    .ok_or_else(|| io::Error::other("too many symbolic links"))?;
+                let link = fs::read_link(&current)?;
+                current.pop();
+                walk(current, &link, remaining_links, allow)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut current = base.to_owned();
+    walk(&mut current, link, &mut 40, &mut allow)?;
+    Ok(current)
 }
 
 fn hash_file(hasher: &mut blake3::Hasher, path: &Path, relative: &Path) -> Result<()> {

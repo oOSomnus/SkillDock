@@ -55,7 +55,7 @@ impl Desktop {
                 .when(show_versions, |view| view.child(div().flex().flex_col().gap_2()
                     .child(div().flex().items_center().gap_2()
                         .child(section_text(language.text("Version to deploy", "迁移时使用的版本")))
-                        .child(control("keep-versions", language.text("Keep separate versions", "保留各版本")).outline()
+                        .child(control("keep-versions", language.text("Keep separate versions", "保留各版本")).outline().disabled(self.busy)
                             .when(matches!(plan.choice, Choice::KeepVersions), |button| button.selected(true).bg(color(palette.selection)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Panel::Migration(plan) = &mut this.panel { plan.choice = Choice::KeepVersions; }
@@ -158,6 +158,7 @@ impl Desktop {
                                 .iter()
                                 .filter(|root| {
                                     root.available
+                                        || root.blocked
                                         || self.snapshot.scan.harnesses.iter().any(|harness| {
                                             harness.present && root.readers.contains(&harness.name)
                                         })
@@ -170,12 +171,14 @@ impl Desktop {
                                     )
                                     .child(tag(
                                         palette,
-                                        if root.available {
+                                        if root.blocked {
+                                            language.text("Unavailable", "不可用")
+                                        } else if root.available {
                                             language.text("Found", "已找到")
                                         } else {
                                             language.text("Will be created", "待创建")
                                         },
-                                        false,
+                                        root.blocked,
                                     ))
                                 }),
                         ),
@@ -237,7 +240,7 @@ impl Desktop {
                                         language.text("Choose folder…", "选择目录…"),
                                     )
                                     .outline()
-                                    .disabled(self.busy)
+                                    .disabled(self.busy || self.folder_picker_visit.is_some())
                                     .on_click(cx.listener(
                                         |this, _, window, cx| this.choose_folder(window, cx),
                                     )),

@@ -84,11 +84,21 @@ impl Desktop {
                 }),
             None => None,
         };
-        let description = if group.description().is_empty() {
-            None
-        } else {
-            Some(group.description().to_owned())
-        };
+        let description = match &self.selection {
+            Some(Selection::Library(id)) => group
+                .variants
+                .iter()
+                .find(|variant| &variant.id == id)
+                .map(|variant| &variant.description),
+            Some(Selection::Source(path)) => group
+                .entries
+                .iter()
+                .find(|entry| &entry.source.path == path)
+                .map(|entry| &entry.source.description),
+            None => None,
+        }
+        .filter(|description| !description.is_empty())
+        .cloned();
         let actions = div().flex().gap_2().children(
             [
                 (Tab::Read, language.text("Read", "阅读")),
@@ -505,6 +515,8 @@ impl Desktop {
                         };
                         let text = if manageable {
                             language.text("Disable", "停用")
+                        } else if external {
+                            language.text("Sources & versions", "来源与版本")
                         } else if other {
                             language.text("Use this version", "换用此版本")
                         } else {
@@ -514,8 +526,12 @@ impl Desktop {
                             control(("toggle", index), text)
                                 .outline()
                                 .disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.plan_links(vec![harness.clone()], !manageable, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if external && !manageable {
+                                        this.change_tab(Tab::Sources, window, cx);
+                                    } else {
+                                        this.plan_links(vec![harness.clone()], !manageable, cx);
+                                    }
                                 })),
                         )
                     })),

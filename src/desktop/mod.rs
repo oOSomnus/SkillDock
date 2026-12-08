@@ -100,6 +100,8 @@ pub struct Desktop {
     editor: Entity<InputState>,
     harness_field: Entity<InputState>,
     path_field: Entity<InputState>,
+    add_folder_visit: u64,
+    folder_picker_visit: Option<u64>,
     notice: Option<(Text, bool)>,
     report: Report,
     _subscriptions: Vec<Subscription>,
@@ -153,6 +155,8 @@ impl Desktop {
             editor,
             harness_field,
             path_field,
+            add_folder_visit: 0,
+            folder_picker_visit: None,
             notice: None,
             report: Report::default(),
             _subscriptions: subscriptions,
@@ -293,6 +297,8 @@ impl Desktop {
 
     fn receive_snapshot(&mut self, snapshot: Snapshot) {
         self.snapshot = snapshot;
+        self.document = None;
+        self.rendered = None;
         if !self
             .snapshot
             .groups
@@ -439,17 +445,35 @@ impl Desktop {
         self.work(
             window,
             cx,
-            move |library| Ok((library.save(&id, revision, &text)?, library.snapshot()?)),
+            move |library| {
+                let document = library.save(&id, revision, &text)?;
+                Ok((document, library.snapshot()))
+            },
             |this, (document, snapshot), window, cx| {
-                this.receive_snapshot(snapshot);
+                let refresh_error = match snapshot {
+                    Ok(snapshot) => {
+                        this.receive_snapshot(snapshot);
+                        None
+                    }
+                    Err(error) => Some(error),
+                };
                 this.show_document(document, window, cx);
-                this.notice = Some((
-                    Text::new(
-                        "Saved. Linked tools can read the updated file.",
-                        "已保存。使用此版本的工具可以读取更新后的文件。",
+                this.notice = Some(match refresh_error {
+                    Some(error) => (
+                        Text::from_error(&error).prefixed(Text::new(
+                            "Saved, but could not refresh the library",
+                            "已保存，但无法刷新资料库",
+                        )),
+                        true,
                     ),
-                    false,
-                ));
+                    None => (
+                        Text::new(
+                            "Saved. Linked tools can read the updated file.",
+                            "已保存。使用此版本的工具可以读取更新后的文件。",
+                        ),
+                        false,
+                    ),
+                });
             },
         );
     }
@@ -479,6 +503,9 @@ impl Desktop {
             return;
         }
         let returning = matches!(panel, Panel::Detail);
+        if matches!(panel, Panel::AddRoot(_)) {
+            self.add_folder_visit += 1;
+        }
         self.panel = panel;
         if returning && self.document.is_none() {
             self.load_selected(window, cx);
@@ -652,6 +679,12 @@ impl Desktop {
     }
 
     fn choose_folder(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.folder_picker_visit.is_some() || !matches!(self.panel, Panel::AddRoot(_)) {
+            return;
+        }
+        let visit = self.add_folder_visit;
+        self.folder_picker_visit = Some(visit);
+        cx.notify();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             directories: true,
             files: false,
@@ -666,8 +699,16 @@ impl Desktop {
             let result = picker.await;
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
+                    if this.folder_picker_visit != Some(visit) {
+                        return;
+                    }
+                    this.folder_picker_visit = None;
+                    cx.notify();
+                    if this.add_folder_visit != visit || !matches!(this.panel, Panel::AddRoot(_)) {
+                        return;
+                    }
                     match result {
-                        Ok(Ok(Some(paths))) if matches!(this.panel, Panel::AddRoot(_)) => {
+                        Ok(Ok(Some(paths))) => {
                             if let Some(path) = paths.into_iter().next() {
                                 this.path_field.update(cx, |field, cx| {
                                     field.set_value(path.to_string_lossy().into_owned(), window, cx)
@@ -696,10 +737,12 @@ impl Desktop {
 
     fn add_folder(&mut self, window: &Window, cx: &mut Context<Self>) {
         let name = self.harness_field.read(cx).value().trim().to_owned();
-        let entered = self.path_field.read(cx).value().trim().to_owned();
+        let entered = self.path_field.read(cx).value();
         let path = match &self.panel {
-            Panel::AddRoot(Some(path)) if path.to_string_lossy() == entered => path.clone(),
-            _ => PathBuf::from(entered),
+            Panel::AddRoot(Some(path)) if path.to_string_lossy() == entered.as_ref() => {
+                path.clone()
+            }
+            _ => PathBuf::from(entered.trim()),
         };
         self.work(
             window,

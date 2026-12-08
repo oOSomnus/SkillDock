@@ -52,6 +52,234 @@ fn group<'a>(snapshot: &'a Snapshot, name: &str) -> &'a SkillGroup {
 }
 
 #[test]
+fn migrates_aliases_before_redirecting_their_referents() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.pack(".agents/skills", "review", "Original")?;
+    let alternate = fixture.pack(".claude/skills", "review", "Alternate")?;
+    let middle_dir = fixture.home.join(".pi/agent/skills");
+    let tip_dir = fixture.home.join("custom");
+    fs::create_dir_all(&middle_dir)?;
+    fs::create_dir(&tip_dir)?;
+    let middle = middle_dir.join("review");
+    let tip = tip_dir.join("review");
+    symlink(&original, &middle)?;
+    symlink("../.pi/agent/skills/review", &tip)?;
+    let mut library = fixture.open()?;
+    library.add_root("Custom", &tip_dir)?;
+    let snapshot = library.snapshot()?;
+    let source = |path: &Path| {
+        group(&snapshot, "review")
+            .entries
+            .iter()
+            .find(|entry| entry.source.path == path)
+            .unwrap()
+            .clone()
+    };
+    let variant = library.import(&source(&alternate))?;
+    let report = library.migrate(
+        &[source(&middle), source(&tip), source(&original)],
+        Choice::UseVariant(variant.id),
+        false,
+    )?;
+    assert_eq!(report.changed, 3, "{:?}", report.notes);
+    assert!(fs::read_to_string(tip.join("SKILL.md"))?.contains("Alternate"));
+
+    let tip_migration = library
+        .snapshot()?
+        .history
+        .into_iter()
+        .find(|record| record.path == tip)
+        .unwrap();
+    fs::remove_file(&middle)?;
+    symlink(&tip, &middle)?;
+    assert!(library.restore(&tip_migration.id).is_err());
+    assert!(fs::read_to_string(tip.join("SKILL.md"))?.contains("Alternate"));
+    Ok(())
+}
+
+#[test]
+fn migration_and_restore_preserve_local_links_and_recreate_the_root() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.pack(".claude/skills", "review", "Original")?;
+    fs::write(original.join("asset"), "asset contents")?;
+    symlink("asset", original.join("helper"))?;
+    symlink("../review/asset", original.join("helper-relative"))?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let report = library.migrate(
+        &group(&snapshot, "review").entries,
+        Choice::KeepVersions,
+        false,
+    )?;
+    assert_eq!(report.changed, 1, "{:?}", report.notes);
+    let migration = library.snapshot()?.history.pop().unwrap();
+    assert_eq!(
+        fs::read_to_string(original.join("helper-relative"))?,
+        "asset contents"
+    );
+    fs::remove_file(&original)?;
+    fs::remove_dir(original.parent().unwrap())?;
+    library.restore(&migration.id)?;
+    assert!(!original.is_symlink());
+    assert_eq!(fs::read_link(original.join("helper"))?, Path::new("asset"));
+    assert_eq!(
+        fs::read_link(original.join("helper-relative"))?,
+        Path::new("../review/asset")
+    );
+    assert_eq!(
+        fs::read_to_string(original.join("helper-relative"))?,
+        "asset contents"
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_a_package_link_that_passes_through_another_directory() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.pack(".agents/skills", "review", "Original")?;
+    fs::write(original.join("asset"), "asset contents")?;
+    let outside = original.with_file_name("outside");
+    fs::create_dir(&outside)?;
+    symlink(&original, outside.join("return"))?;
+    let link = original.join("helper");
+    symlink("../outside/return/asset", &link)?;
+    assert_eq!(link.canonicalize()?, original.join("asset"));
+    let snapshot = fixture.open()?.snapshot()?;
+    assert!(!group(&snapshot, "review").entries[0].adoptable());
+    Ok(())
+}
+
+#[test]
+fn apply_rechecks_for_an_external_copy_without_creating_the_missing_root() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.pack(".claude/skills", "review", "Original")?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let variant = library.import(&group(&snapshot, "review").entries[0])?;
+    let plan = library
+        .snapshot()?
+        .plan_links("review", &variant.id, &["Pi".into()], true);
+    assert_eq!(plan.changes.len(), 1);
+    let external = fixture.pack(".agents/skills", "review", "External")?;
+    let report = library.apply_links(plan)?;
+    assert_eq!(report.changed, 0);
+    assert_eq!(report.notes.len(), 1);
+    assert!(
+        report.notes[0]
+            .message
+            .get(Language::English)
+            .contains("external skill")
+    );
+    assert!(!fixture.home.join(".pi").exists());
+    assert!(external.is_dir());
+    Ok(())
+}
+
+#[test]
+fn disables_a_broken_directory_link_with_a_file_like_name() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let source = fixture.pack(".pi/agent/skills", "review", "Original")?;
+    let renamed = source.with_file_name("review.md");
+    fs::rename(&source, &renamed)?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let report = library.migrate(
+        &group(&snapshot, "review").entries,
+        Choice::KeepVersions,
+        false,
+    )?;
+    assert_eq!(report.changed, 1, "{:?}", report.notes);
+    let snapshot = library.snapshot()?;
+    let variant = &group(&snapshot, "review").variants[0];
+    fs::remove_dir_all(variant.document.parent().unwrap())?;
+    let plan = library
+        .snapshot()?
+        .plan_links("review", &variant.id, &["Pi".into()], false);
+    let report = library.apply_links(plan)?;
+    assert_eq!(report.changed, 1, "{:?}", report.notes);
+    assert!(fs::symlink_metadata(&renamed).is_err());
+    Ok(())
+}
+
+#[test]
+fn claude_reserves_synced_only_in_its_builtin_root() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let reserved = fixture.pack(".claude/skills", "synced", "Reserved")?;
+    let custom = fixture.pack("custom", "synced", "Custom")?;
+    let mut library = fixture.open()?;
+    library.add_root("Claude Code", custom.parent().unwrap())?;
+    let snapshot = library.snapshot()?;
+    let entries = &group(&snapshot, "synced").entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].source.path, custom);
+    fs::remove_dir_all(&reserved)?;
+    let variant = library.import(&entries[0])?;
+    let db = rusqlite::Connection::open(library.data_dir().join("library.sqlite3"))?;
+    db.execute("DELETE FROM roots WHERE harness = 'Claude Code'", [])?;
+    let plan = library
+        .snapshot()?
+        .plan_links("synced", &variant.id, &["Claude Code".into()], true);
+    assert!(plan.changes.is_empty());
+    assert_eq!(plan.notes[0].path, reserved);
+    Ok(())
+}
+
+#[test]
+fn pi_is_detected_from_an_executable_or_a_config_directory() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let bin = fixture.home.join("bin");
+    fs::create_dir(&bin)?;
+    let pi = bin.join("pi");
+    fs::write(&pi, "pi")?;
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o644))?;
+    let mut environment = Environment::under(fixture.home.clone(), None);
+    environment.path.push(bin);
+    let library = Library::open(environment.clone())?;
+    let present = || -> Result<bool> {
+        Ok(library
+            .snapshot()?
+            .present_targets()
+            .iter()
+            .any(|name| name == "Pi"))
+    };
+    assert!(!present()?);
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o755))?;
+    assert!(present()?);
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o644))?;
+    fs::create_dir_all(&environment.pi)?;
+    assert!(present()?);
+    Ok(())
+}
+
+#[test]
+fn unsuccessful_import_and_migration_clean_up_their_private_copies() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.pack(".agents/skills", "review", "Original")?;
+    let mut library = fixture.open()?;
+    let db = rusqlite::Connection::open(library.data_dir().join("library.sqlite3"))?;
+    db.execute_batch("CREATE TRIGGER reject_import BEFORE INSERT ON variants BEGIN SELECT RAISE(ABORT, 'test failure'); END;")?;
+    let snapshot = library.snapshot()?;
+    let entries = &group(&snapshot, "review").entries;
+    assert!(library.import(&entries[0]).is_err());
+    assert!(
+        fs::read_dir(library.data_dir().join("skills"))?
+            .next()
+            .is_none()
+    );
+    db.execute_batch("DROP TRIGGER reject_import;
+        CREATE TRIGGER reject_migration BEFORE INSERT ON migrations BEGIN SELECT RAISE(ABORT, 'test failure'); END;")?;
+    let report = library.migrate(entries, Choice::KeepVersions, false)?;
+    assert_eq!(report.changed, 0);
+    assert!(!original.is_symlink());
+    assert!(
+        fs::read_dir(library.data_dir().join("backups"))?
+            .next()
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn appearance_defaults_to_system_and_persists_changes() -> Result<()> {
     let fixture = Fixture::new()?;
     let library = fixture.open()?;
@@ -325,6 +553,13 @@ fn invalid_links_and_unavailable_roots_are_reported_without_changing_sources() -
             .diagnostics
             .iter()
             .any(|issue| issue.path == gemini.join("skills"))
+    );
+    assert!(
+        snapshot
+            .scan
+            .roots
+            .iter()
+            .any(|root| root.path == gemini.join("skills") && root.blocked && !root.available)
     );
     let suggestions = snapshot.suggested_migrations();
     assert_eq!(suggestions.len(), 1);

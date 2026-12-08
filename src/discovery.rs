@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Result, bail};
+use rustix::fs::{Access, AtFlags, CWD, accessat};
 
 use crate::package::{SKILL_FILE, read_metadata, valid_name};
 
@@ -152,11 +153,22 @@ pub struct Root {
     pub readers: Vec<String>,
     pub preferred: Vec<String>,
     pub available: bool,
+    pub blocked: bool,
+    claude_skills: bool,
     layouts: BTreeMap<String, Layout>,
 }
 
 impl Root {
-    fn readers_for(&self, shape: Shape, depth: usize) -> Vec<String> {
+    pub(crate) fn reserves(&self, path: &Path) -> bool {
+        self.claude_skills
+            && path.parent() == Some(&self.path)
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("synced"))
+    }
+
+    pub(crate) fn readers_for(&self, shape: Shape, depth: usize) -> Vec<String> {
         self.layouts
             .iter()
             .filter(|(_, layout)| layout.supports(shape, depth))
@@ -289,10 +301,12 @@ pub(crate) fn scan(environment: &Environment, custom_roots: &[CustomRoot]) -> Sc
                 .roots
                 .iter()
                 .any(|(path, _, preferred)| *preferred && path.is_dir())
-            || environment
-                .path
-                .iter()
-                .any(|dir| dir.join(definition.executable).is_file());
+            || environment.path.iter().any(|dir| {
+                let executable = dir.join(definition.executable);
+                executable.is_file()
+                    && (definition.name != "Pi"
+                        || accessat(CWD, &executable, Access::EXEC_OK, AtFlags::EACCESS).is_ok())
+            });
         harnesses.insert(definition.name.to_owned(), present);
         for (path, layout, preferred) in definition.roots {
             add_root(
@@ -335,7 +349,16 @@ pub(crate) fn scan(environment: &Environment, custom_roots: &[CustomRoot]) -> Sc
         );
     }
 
-    for root in roots.values() {
+    if let Ok(claude_skills) = canonical_location(&environment.claude.join("skills"))
+        && let Some(root) = roots.get_mut(&claude_skills)
+    {
+        root.claude_skills = true;
+    }
+    for root in roots.values_mut() {
+        if root.blocked {
+            continue;
+        }
+        let before_scan = result.diagnostics.len();
         match fs::metadata(&root.path) {
             Ok(info) if info.is_dir() => {
                 let depth = root
@@ -365,6 +388,9 @@ pub(crate) fn scan(environment: &Environment, custom_roots: &[CustomRoot]) -> Sc
                 message: Text::plain(error.to_string()),
             }),
         }
+        root.blocked = result.diagnostics[before_scan..]
+            .iter()
+            .any(|issue| issue.path == root.path);
     }
     result
         .installations
@@ -386,14 +412,14 @@ fn add_root(
     layout: Layout,
     preferred: bool,
 ) {
-    let path = match canonical_location(path) {
-        Ok(path) => path,
+    let (path, blocked) = match canonical_location(path) {
+        Ok(path) => (path, false),
         Err(error) => {
             diagnostics.push(Diagnostic {
                 path: path.to_owned(),
                 message: Text::plain(error.to_string()),
             });
-            return;
+            (path.to_owned(), true)
         }
     };
     if path.starts_with(data) || data.starts_with(&path) {
@@ -407,7 +433,9 @@ fn add_root(
         return;
     }
     let root = roots.entry(path.clone()).or_insert_with(|| Root {
-        available: path.is_dir(),
+        available: !blocked && path.is_dir(),
+        blocked,
+        claude_skills: false,
         path,
         readers: Vec::new(),
         preferred: Vec::new(),
@@ -437,8 +465,12 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn directory(&mut self, path: &Path, depth: usize, seen: &mut BTreeSet<PathBuf>) {
-        let Ok(actual_path) = path.canonicalize() else {
-            return;
+        let actual_path = match path.canonicalize() {
+            Ok(actual_path) => actual_path,
+            Err(error) => {
+                self.diagnostic(path, Text::plain(error.to_string()));
+                return;
+            }
         };
         if !seen.insert(actual_path) {
             return;
@@ -472,14 +504,7 @@ impl Walk<'_> {
         if file_name.starts_with('.') || file_name == "node_modules" {
             return;
         }
-        if depth == 1
-            && file_name.eq_ignore_ascii_case("synced")
-            && self
-                .root
-                .readers
-                .iter()
-                .any(|reader| reader == "Claude Code")
-        {
+        if self.root.reserves(path) {
             return;
         }
         let metadata = match fs::symlink_metadata(path) {

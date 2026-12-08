@@ -165,7 +165,12 @@ fn strip_marker(markdown: &str) -> String {
     };
     let trimmed = first.trim_start();
     let marker_width = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    let content = trimmed[marker_width..].trim_start();
+    let padding = &trimmed[marker_width..];
+    let content = if padding.starts_with("     ") {
+        &padding[1..]
+    } else {
+        padding.trim_start()
+    };
     let indent = " ".repeat((first.len() - content.len()).min(8));
     let mut text = content.to_owned();
     for line in lines {
@@ -196,6 +201,21 @@ fn safe_markdown(markdown: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_indented_code_inside_a_list_item() {
+        let document = Preview::new("-     echo hello\n");
+        let Block::List(items) = &document.0[0] else {
+            panic!("missing list")
+        };
+        let Block::Markdown(item) = &items[0].1.0[0] else {
+            panic!("missing item text")
+        };
+        assert!(
+            Parser::new(item.as_str())
+                .any(|event| matches!(event, Event::Start(Tag::CodeBlock(_))))
+        );
+    }
 
     #[test]
     fn keeps_list_text_and_nesting_in_the_native_preview() {

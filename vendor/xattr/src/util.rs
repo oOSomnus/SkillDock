@@ -50,6 +50,17 @@ pub unsafe fn allocate_loop<F: FnMut(*mut u8, usize) -> ssize_t>(mut f: F) -> io
 
         let ret = (f)(vec.as_mut_ptr(), vec.capacity());
         if ret >= 0 {
+            #[cfg(target_os = "freebsd")]
+            if ret as usize == vec.capacity() {
+                let available = (f)(ptr::null_mut(), 0);
+                if available < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if available as usize > vec.capacity() {
+                    vec.reserve_exact(available as usize);
+                    continue;
+                }
+            }
             vec.set_len(ret as usize);
             break;
         } else {

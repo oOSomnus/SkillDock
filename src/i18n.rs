@@ -11,18 +11,25 @@ pub enum Language {
 
 impl Language {
     pub fn system() -> Self {
-        let locale = ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"]
+        ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"]
             .into_iter()
             .filter_map(|key| env::var(key).ok())
-            .find(|value| !value.trim().is_empty());
-        locale.as_deref().map(Self::from_locale).unwrap_or_default()
+            .find_map(|value| Self::supported_locale(&value))
+            .unwrap_or_default()
     }
 
     pub fn from_locale(locale: &str) -> Self {
-        match locale.trim().split(['-', '_', '.', '@', ':']).next() {
-            Some(code) if code.eq_ignore_ascii_case("zh") => Self::Chinese,
-            _ => Self::English,
-        }
+        Self::supported_locale(locale).unwrap_or_default()
+    }
+
+    fn supported_locale(locale: &str) -> Option<Self> {
+        locale.split(':').find_map(|entry| {
+            match entry.trim().split(['-', '_', '.', '@']).next()? {
+                code if code.eq_ignore_ascii_case("zh") => Some(Self::Chinese),
+                code if code.eq_ignore_ascii_case("en") => Some(Self::English),
+                _ => None,
+            }
+        })
     }
 
     pub fn text<'a>(self, english: &'a str, chinese: &'a str) -> &'a str {
@@ -161,6 +168,8 @@ mod tests {
         assert_eq!(Language::from_locale("zh-Hans"), Language::Chinese);
         assert_eq!(Language::from_locale("en_US.UTF-8"), Language::English);
         assert_eq!(Language::from_locale("fr_FR.UTF-8"), Language::English);
+        assert_eq!(Language::from_locale("fr:zh_CN:en"), Language::Chinese);
+        assert_eq!(Language::from_locale("fr:en:zh_CN"), Language::English);
     }
 
     #[test]
