@@ -273,6 +273,7 @@ impl Desktop {
         let language = self.language;
         let palette = Palette::current(cx);
         let name = group.name.clone();
+        let tool = self.tool_choosing_version(group);
         scroll("source-list")
             .flex()
             .flex_col()
@@ -287,6 +288,7 @@ impl Desktop {
                         language.text("Sources & versions", "来源与版本"),
                     ))
                     .when(group.entries.iter().any(Entry::adoptable), |row| {
+                        let name = name.clone();
                         row.child(
                             primary(
                                 palette,
@@ -324,6 +326,30 @@ impl Desktop {
                                 },
                                 display_path(&variant.origin),
                             )
+                            .when_some(tool.filter(|_| variant.digest.is_some()), |row, tool| {
+                                let name = name.clone();
+                                let id = variant.id.clone();
+                                let tool = tool.to_owned();
+                                row.child(
+                                    control(
+                                        ("enable-version", index),
+                                        language.text("Enable", "启用"),
+                                    )
+                                    .outline()
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            let plan = this.snapshot.plan_links(
+                                                &name,
+                                                &id,
+                                                std::slice::from_ref(&tool),
+                                                true,
+                                            );
+                                            this.apply_tool_links(plan, &tool, window, cx);
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
                                 control(
                                     key(format!("read-{}", variant.id)),

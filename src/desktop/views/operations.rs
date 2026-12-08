@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 
 use gpui::prelude::FluentBuilder;
-use gpui_component::{Selectable, input::Input};
+use gpui_component::{Selectable, input::Input, progress::Progress};
 use skilldock::{
     i18n::Language,
-    library::{Choice, DeletePlan, LinkPlan, SkillGroup},
+    library::{Choice, DeletePlan, LinkPlan, MigrationProgress, SkillGroup},
 };
 
 use super::{
@@ -12,7 +12,7 @@ use super::{
     display_path, div, issue, item, library_version, page, path_label, primary, px, scroll,
     section_text, subtle, tag,
 };
-use crate::desktop::{Migration, Panel, theme::*};
+use crate::desktop::{Migration, MigrationStatus, Panel, theme::*};
 
 impl Desktop {
     pub(super) fn migration(&self, plan: &Migration, cx: &Context<Self>) -> Div {
@@ -126,7 +126,11 @@ impl Desktop {
                                 })))
                         })))
                 }),
-            div().flex().items_center().justify_end().gap_2()
+            div().flex().items_center().justify_end().gap_4()
+                .when_some(self.migration_status, |footer, status| {
+                    footer.child(self.migration_progress(status, palette))
+                })
+                .child(div().flex().items_center().gap_2().flex_shrink_0()
                 .child(control("migration-skip", skip_label).ghost().disabled(self.busy)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if back_to_batch {
@@ -146,8 +150,49 @@ impl Desktop {
                     Language::English => format!("Migrate {}", language.count(count, "item", "items", "")),
                     Language::Chinese => format!("迁移 {count} 项"),
                 }, count == 0 || self.busy)
-                    .on_click(cx.listener(|this, _, window, cx| this.run_migration(window, cx)))),
+                    .on_click(cx.listener(|this, _, window, cx| this.run_migration(window, cx))))),
         )
+    }
+
+    fn migration_progress(&self, status: MigrationStatus, palette: &Palette) -> Div {
+        let language = self.language;
+        let (phase, count, percentage) = match status {
+            MigrationStatus::Running(MigrationProgress::Preparing { processed, total }) => (
+                language.text("Preparing sources…", "正在准备来源…"),
+                Some(format!("{processed} / {total}")),
+                50. * processed as f32 / total as f32,
+            ),
+            MigrationStatus::Running(MigrationProgress::Applying { processed, total }) => (
+                language.text("Replacing links…", "正在替换链接…"),
+                Some(format!("{processed} / {total}")),
+                50. + 50. * processed as f32 / total as f32,
+            ),
+            MigrationStatus::Refreshing => (
+                language.text("Refreshing the library…", "正在刷新资料库…"),
+                None,
+                100.,
+            ),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .text_color(color(palette.muted))
+                    .child(div().min_w_0().truncate().child(phase))
+                    .when_some(count, |row, count| {
+                        row.child(div().flex_shrink_0().child(count))
+                    }),
+            )
+            .child(Progress::new().bg(color(palette.accent)).value(percentage))
     }
 
     pub(super) fn delete_preview(&self, plan: &DeletePlan, cx: &Context<Self>) -> Div {
@@ -415,7 +460,7 @@ impl Desktop {
                             .when(change.readers.len() > 1, |row| {
                                 row.child(tag(
                                     palette,
-                                    language.text("Shared folder", "共享目录"),
+                                    language.text("Multiple tools", "影响多个工具"),
                                     false,
                                 ))
                             })

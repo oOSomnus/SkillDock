@@ -8,7 +8,7 @@ use anyhow::Result;
 use skilldock::{
     discovery::Environment,
     i18n::Language,
-    library::{Appearance, Choice, DeleteTarget, Library, SkillGroup, Snapshot},
+    library::{Appearance, Choice, DeleteTarget, Library, MigrationProgress, SkillGroup, Snapshot},
 };
 
 struct Fixture {
@@ -91,6 +91,86 @@ fn later_scans_find_and_migrate_new_skills_after_first_run() -> Result<()> {
     assert!(new.iter().all(|path| path.is_symlink()));
     assert!(!conflict.is_symlink());
     assert_eq!(library.snapshot()?.pending_migration_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn migration_progress_counts_failed_preparation_and_successful_links() -> Result<()> {
+    use MigrationProgress::{Applying, Preparing};
+
+    let fixture = Fixture::new()?;
+    let missing = fixture.pack(".codex/skills", "missing", "Removed before migration")?;
+    let ready = fixture.pack(".codex/skills", "ready", "Ready to migrate")?;
+    let mut library = fixture.open()?;
+    let selections = library.snapshot()?.suggested_migrations();
+    fs::remove_dir_all(&missing)?;
+
+    let mut events = Vec::new();
+    let report =
+        library.migrate_with_progress(&selections, Choice::KeepVersions, true, |event| {
+            events.push((event, ready.is_symlink()));
+        })?;
+    assert_eq!(report.changed, 1);
+    assert_eq!(report.notes[0].path, missing);
+    assert_eq!(
+        events,
+        [
+            (
+                Preparing {
+                    processed: 0,
+                    total: 2
+                },
+                false
+            ),
+            (
+                Preparing {
+                    processed: 1,
+                    total: 2
+                },
+                false
+            ),
+            (
+                Preparing {
+                    processed: 2,
+                    total: 2
+                },
+                false
+            ),
+            (
+                Applying {
+                    processed: 1,
+                    total: 2
+                },
+                false
+            ),
+            (
+                Applying {
+                    processed: 2,
+                    total: 2
+                },
+                true
+            ),
+        ]
+    );
+
+    let mut events = Vec::new();
+    let error = library.migrate_with_progress(
+        &selections,
+        Choice::UseVariant("unknown".into()),
+        false,
+        |event| {
+            events.push(event);
+        },
+    );
+    assert!(error.is_err());
+    assert_eq!(
+        events,
+        [Preparing {
+            processed: 0,
+            total: 2
+        }]
+    );
+    assert!(ready.is_symlink());
     Ok(())
 }
 
@@ -708,6 +788,76 @@ fn apply_rejects_readers_added_after_preview() -> Result<()> {
     assert_eq!(library.apply_links(fresh)?.changed, 1);
     assert!(destination.is_symlink());
     assert!(source.is_dir());
+    Ok(())
+}
+
+#[test]
+fn tool_link_changes_cover_versions_and_recheck_affected_tools() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let first = fixture.pack(".cursor/skills", "review", "First version")?;
+    let second = fixture.pack("cursor-extra", "review", "Second version")?;
+    let other = fixture.pack(".pi/agent/skills", "review", "Other tool")?;
+    let mut library = fixture.open()?;
+    library.add_root("Cursor", second.parent().unwrap())?;
+    let snapshot = library.snapshot()?;
+    let entries = &group(&snapshot, "review").entries;
+    assert_eq!(
+        library
+            .migrate(entries, Choice::KeepVersions, false)?
+            .changed,
+        3
+    );
+
+    let plan = library.snapshot()?.plan_tool_disable("review", "Cursor");
+    assert_eq!(plan.changes.len(), 2);
+    assert!(
+        plan.changes
+            .iter()
+            .all(|change| change.readers == ["Cursor"])
+    );
+    let alias_dir = fixture.home.join(".claude/skills");
+    fs::create_dir_all(&alias_dir)?;
+    let alias = alias_dir.join("review");
+    symlink(&first, &alias)?;
+
+    let report = library.apply_links(plan)?;
+    assert_eq!(report.changed, 1);
+    assert_eq!(report.notes[0].path, first);
+    assert!(alias.exists());
+    assert!(first.is_symlink());
+    assert!(fs::symlink_metadata(second).is_err());
+    assert!(other.is_symlink());
+
+    let snapshot = library.snapshot()?;
+    let plan = snapshot.plan_tool_disable("review", "Cursor");
+    assert_eq!(plan.changes.len(), 1);
+    assert!(
+        plan.changes[0]
+            .readers
+            .iter()
+            .any(|reader| reader == "Claude Code")
+    );
+    assert_eq!(library.apply_links(plan)?.changed, 1);
+    assert!(alias.is_symlink());
+    assert!(!alias.exists());
+    assert!(other.is_symlink());
+    let snapshot = library.snapshot()?;
+    let versions = &group(&snapshot, "review").variants;
+    assert_eq!(versions.len(), 3);
+    let original = versions
+        .iter()
+        .find(|version| version.origin == first)
+        .unwrap();
+    let plan = snapshot.plan_links("review", &original.id, &["Cursor".into()], true);
+    assert_eq!(plan.changes.len(), 1);
+    assert!(
+        plan.changes[0]
+            .readers
+            .iter()
+            .any(|reader| reader == "Claude Code")
+    );
+    assert_eq!(library.apply_links(plan)?.changed, 1);
+    assert!(alias.exists());
     Ok(())
 }
 

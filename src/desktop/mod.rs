@@ -16,8 +16,8 @@ use skilldock::{
     discovery::Environment,
     i18n::{Language, LocalizedContext, LocalizedText as Text},
     library::{
-        Appearance, Choice, DeletePlan, DeleteTarget, Document, Entry, Library, LinkPlan, Report,
-        SkillGroup, Snapshot,
+        Appearance, Choice, DeletePlan, DeleteTarget, Document, Entry, Library, LinkPlan,
+        MigrationProgress, Report, SkillGroup, Snapshot,
     },
 };
 
@@ -65,6 +65,12 @@ impl Migration {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MigrationStatus {
+    Running(MigrationProgress),
+    Refreshing,
+}
+
 #[derive(Default)]
 enum Panel {
     #[default]
@@ -91,6 +97,7 @@ pub struct Desktop {
     data: PathBuf,
     snapshot: Snapshot,
     pending_migrations: usize,
+    migration_status: Option<MigrationStatus>,
     initialized: bool,
     appearance: Appearance,
     language: Language,
@@ -182,6 +189,7 @@ impl Desktop {
             data: PathBuf::new(),
             snapshot: Snapshot::default(),
             pending_migrations: 0,
+            migration_status: None,
             initialized: false,
             appearance: Appearance::System,
             language,
@@ -243,6 +251,7 @@ impl Desktop {
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
                     this.busy = false;
+                    this.migration_status = None;
                     match result {
                         Ok(value) => done(this, value, window, cx),
                         Err(error) => this.notice = Some((Text::from_error(&error), true)),
@@ -400,6 +409,11 @@ impl Desktop {
 
     fn update_snapshot(&mut self, snapshot: Snapshot) {
         self.snapshot = snapshot;
+        if let Filter::Harness(tool) = &self.filter
+            && !self.snapshot.present_targets().contains(tool)
+        {
+            self.filter = Filter::All;
+        }
         if !self
             .snapshot
             .groups
@@ -472,6 +486,16 @@ impl Desktop {
     }
 
     fn change_group(&mut self, name: String, window: &Window, cx: &mut Context<Self>) {
+        self.open_skill(name, None, window, cx);
+    }
+
+    fn open_skill(
+        &mut self,
+        name: String,
+        tab: Option<Tab>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy || !self.may_leave(cx) {
             return;
         }
@@ -481,13 +505,15 @@ impl Desktop {
         }
         self.normalize_selection();
         self.panel = Panel::Detail;
-        let tab = if self.group().is_some_and(|group| group.conflict()) {
-            Tab::Sources
-        } else {
-            Tab::Read
-        };
-        self.tab = tab;
+        self.tab = tab.unwrap_or_else(|| {
+            if self.group().is_some_and(|group| group.conflict()) {
+                Tab::Sources
+            } else {
+                Tab::Read
+            }
+        });
         self.load_selected(window, cx);
+        cx.notify();
     }
 
     fn load_selected(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -704,16 +730,33 @@ impl Desktop {
             return;
         };
         let selections = plan.chosen();
+        if self.busy || selections.is_empty() {
+            return;
+        }
         let choice = plan.choice.clone();
         let finish_first_run = plan.first_run || self.snapshot.first_run;
+        let initial = MigrationStatus::Running(MigrationProgress::Preparing {
+            processed: 0,
+            total: selections.len(),
+        });
+        self.migration_status = Some(initial);
+        let latest = Arc::new(Mutex::new(initial));
+        let progress = latest.clone();
         self.work(
             window,
             cx,
             move |library| {
-                Ok((
-                    library.migrate(&selections, choice, finish_first_run)?,
-                    library.snapshot()?,
-                ))
+                let report = library.migrate_with_progress(
+                    &selections,
+                    choice,
+                    finish_first_run,
+                    |event| {
+                        *progress.lock().expect("migration progress lock") =
+                            MigrationStatus::Running(event);
+                    },
+                )?;
+                *progress.lock().expect("migration progress lock") = MigrationStatus::Refreshing;
+                Ok((report, library.snapshot()?))
             },
             |this, (report, snapshot), window, cx| {
                 this.accept_report(report, snapshot, window, cx, |count| {
@@ -727,6 +770,30 @@ impl Desktop {
                 });
             },
         );
+        let epoch = self.work_epoch;
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                executor.timer(Duration::from_millis(50)).await;
+                let status = *latest.lock().expect("migration progress lock");
+                let active = cx.update(|_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.work_epoch != epoch || this.migration_status.is_none() {
+                            return false;
+                        }
+                        if this.migration_status != Some(status) {
+                            this.migration_status = Some(status);
+                            cx.notify();
+                        }
+                        true
+                    })
+                });
+                if !matches!(active, Ok(Ok(true))) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn skip_first_run(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -774,7 +841,32 @@ impl Desktop {
         let Panel::Link(plan) = &self.panel else {
             return;
         };
-        let plan = plan.clone();
+        self.run_link_plan(plan.clone(), window, cx);
+    }
+
+    fn apply_tool_links(
+        &mut self,
+        plan: LinkPlan,
+        tool: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy
+            || !matches!(self.panel, Panel::Detail)
+            || !matches!(&self.filter, Filter::Harness(current) if current == tool)
+            || !self.may_leave(cx)
+        {
+            return;
+        }
+        if plan.changes.is_empty() || plan.changes.iter().any(|change| change.readers != [tool]) {
+            self.panel = Panel::Link(plan);
+            cx.notify();
+        } else {
+            self.run_link_plan(plan, window, cx);
+        }
+    }
+
+    fn run_link_plan(&mut self, plan: LinkPlan, window: &Window, cx: &mut Context<Self>) {
         self.work(
             window,
             cx,

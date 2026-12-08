@@ -24,6 +24,7 @@ mod migration;
 
 pub use deletion::{DeleteLocation, DeletePlan, DeleteTarget};
 pub use links::{LinkChange, LinkPlan};
+pub use migration::MigrationProgress;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
