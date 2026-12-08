@@ -188,19 +188,60 @@ fn visit_pack(root: &Path, path: &Path, hasher: &mut blake3::Hasher) -> Result<(
 pub(crate) fn resolve_link(
     base: &Path,
     link: &Path,
+    allow: impl FnMut(&Path) -> bool,
+) -> io::Result<PathBuf> {
+    resolve_link_with(base, link, allow, symlink_target)
+}
+
+pub(crate) fn resolve_link_after_replacement(
+    alias: &Path,
+    destination: &Path,
+    replacement: &Path,
+) -> Option<io::Result<PathBuf>> {
+    let mut affected = false;
+    let resolved = resolve_link_with(
+        Path::new("/"),
+        alias,
+        |_| true,
+        |path| {
+            if path == destination {
+                affected = true;
+                Ok(Some(replacement.to_owned()))
+            } else {
+                symlink_target(path)
+            }
+        },
+    );
+    affected.then_some(resolved)
+}
+
+fn symlink_target(path: &Path) -> io::Result<Option<PathBuf>> {
+    if fs::symlink_metadata(path)?.is_symlink() {
+        Ok(Some(fs::read_link(path)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn resolve_link_with(
+    base: &Path,
+    link: &Path,
     mut allow: impl FnMut(&Path) -> bool,
-) -> std::io::Result<PathBuf> {
+    mut read_link: impl FnMut(&Path) -> io::Result<Option<PathBuf>>,
+) -> io::Result<PathBuf> {
     fn walk(
         current: &mut PathBuf,
         path: &Path,
         remaining_links: &mut usize,
         allow: &mut impl FnMut(&Path) -> bool,
-    ) -> std::io::Result<()> {
-        use std::{io, path::Component};
+        read_link: &mut impl FnMut(&Path) -> io::Result<Option<PathBuf>>,
+    ) -> io::Result<()> {
+        use std::path::Component;
         for component in path.components() {
             match component {
                 Component::RootDir => *current = PathBuf::from("/"),
                 Component::ParentDir => {
+                    require_directory(current)?;
                     current.pop();
                 }
                 Component::Normal(name) => current.push(name),
@@ -213,21 +254,31 @@ pub(crate) fn resolve_link(
                 ));
             }
             if matches!(component, Component::Normal(_))
-                && fs::symlink_metadata(&current)?.is_symlink()
+                && let Some(link) = read_link(current)?
             {
                 *remaining_links = remaining_links
                     .checked_sub(1)
                     .ok_or_else(|| io::Error::other("too many symbolic links"))?;
-                let link = fs::read_link(&current)?;
                 current.pop();
-                walk(current, &link, remaining_links, allow)?;
+                walk(current, &link, remaining_links, allow, read_link)?;
             }
+        }
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
+            require_directory(current)?;
+        }
+        Ok(())
+    }
+
+    fn require_directory(path: &Path) -> io::Result<()> {
+        if !fs::metadata(path)?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
         }
         Ok(())
     }
 
     let mut current = base.to_owned();
-    walk(&mut current, link, &mut 40, &mut allow)?;
+    walk(&mut current, link, &mut 40, &mut allow, &mut read_link)?;
     Ok(current)
 }
 

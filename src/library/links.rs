@@ -83,8 +83,10 @@ impl Library {
             )
         );
         guard_root(&change.root, &change.path)?;
+        let readers = change.readers_in(root);
         ensure!(
-            identity(&change.path)? == change.stamp,
+            identity(&change.path)? == change.stamp
+                && (!change.enabling() || readers == change.readers),
             Text::new(
                 "The destination changed after the preview. Rescan and try again.",
                 "目标在预览之后发生变化，请刷新"
@@ -120,7 +122,6 @@ impl Library {
                 )
             );
             let deployments = self.deployments()?;
-            let readers = change.readers_in(root);
             if let Some(source) = same_name_sources(&next.name, &readers, scan.installations.iter())
                 .find(|source| {
                     !deployments.iter().any(|record| {
@@ -204,9 +205,11 @@ impl Snapshot {
             return plan;
         };
         let mut changes = BTreeMap::new();
-        let add_change = |change: LinkChange,
+        let add_change = |mut change: LinkChange,
+                          root: &Root,
                           plan: &mut LinkPlan,
                           changes: &mut BTreeMap<PathBuf, LinkChange>| {
+            change.readers = change.readers_in(root);
             let conflicts: Vec<_> = same_name_sources(
                 name,
                 &change.readers,
@@ -283,12 +286,14 @@ impl Snapshot {
                             .scan
                             .roots
                             .iter()
-                            .find(|root| root.path == entry.source.root);
-                        let mut change = change_for_entry(entry, Some(variant_id.to_owned()));
-                        if let Some(root) = root {
-                            change.readers = change.readers_in(root);
-                        }
-                        add_change(change, &mut plan, &mut changes);
+                            .find(|root| root.path == entry.source.root)
+                            .expect("source has a scanned skills directory");
+                        add_change(
+                            change_for_entry(entry, Some(variant_id.to_owned())),
+                            root,
+                            &mut plan,
+                            &mut changes,
+                        );
                     }
                 }
                 continue;
@@ -325,13 +330,14 @@ impl Snapshot {
                     add_change(
                         LinkChange {
                             path,
-                            readers: root.readers_for(Shape::Directory, 1),
+                            readers: Vec::new(),
                             root: root.path.clone(),
                             previous: None,
                             next: Some(variant_id.to_owned()),
                             shape: Shape::Directory,
                             stamp: None,
                         },
+                        root,
                         &mut plan,
                         &mut changes,
                     );

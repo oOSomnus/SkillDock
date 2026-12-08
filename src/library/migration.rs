@@ -152,7 +152,12 @@ impl Library {
 
         // Snapshot every selected source before changing a path that another source might link to.
         let mut prepared = Vec::new();
-        let mut failed_aliases = Vec::new();
+        let mut unmigrated_aliases: BTreeMap<_, _> = scan
+            .installations
+            .iter()
+            .filter(|source| source.link.is_some() && source.target.is_some())
+            .map(|source| (source.path.as_path(), source))
+            .collect();
         for selection in selections {
             match self.ensure_variant(selection, &scan, &mut known) {
                 Ok(original) => {
@@ -167,15 +172,10 @@ impl Library {
                     }
                     prepared.push((selection, original));
                 }
-                Err(error) => {
-                    if selection.source.link.is_some() {
-                        failed_aliases.push(selection.source.path.as_path());
-                    }
-                    report.notes.push(Diagnostic {
-                        path: selection.source.path.clone(),
-                        message: Text::from_error(&error),
-                    });
-                }
+                Err(error) => report.notes.push(Diagnostic {
+                    path: selection.source.path.clone(),
+                    message: Text::from_error(&error),
+                }),
             }
         }
         let order = migration_order(prepared.iter().map(|(entry, _)| *entry).collect());
@@ -183,22 +183,20 @@ impl Library {
         prepared.sort_by_key(|(index, _)| order[*index]);
         for (_, (entry, original)) in prepared {
             let variant = selected.as_ref().unwrap_or(&original);
-            let dependent = (variant.digest != original.digest)
-                .then(|| {
-                    failed_aliases
-                        .iter()
-                        .find(|alias| link_crosses(alias, &entry.source.path))
-                })
-                .flatten();
+            let path = &entry.source.path;
+            let replacement = variant.link_target(entry.source.shape);
+            let dependent = unmigrated_aliases.values().find(|alias| {
+                alias.path != *path && replacement_affects_alias(alias, path, replacement)
+            });
             let result = match dependent {
                 Some(alias) => Err(Text::new(
-                    format!("Changing this skill would change the version used by the unmigrated link at {}", alias.display()),
-                    format!("变更此技能会改变未迁移链接 {} 使用的版本", alias.display()),
+                    format!("Changing this skill would break or change the version used by the unmigrated link at {}", alias.path.display()),
+                    format!("变更此技能会破坏未迁移链接 {} 或改变其使用的版本", alias.path.display()),
                 ).into()),
                 None => self.adopt(entry, variant, &scan),
             };
-            if result.is_err() && entry.source.link.is_some() {
-                failed_aliases.push(entry.source.path.as_path());
+            if result.is_ok() {
+                unmigrated_aliases.remove(path.as_path());
             }
             report.attempt(entry.source.path.clone(), || result);
         }
@@ -412,20 +410,24 @@ fn validate_restore_link(parent: &Path, destination: &Path, link: &Path) -> Resu
     Ok(())
 }
 
-fn link_crosses(alias: &Path, referent: &Path) -> bool {
-    let Some(parent) = alias.parent() else {
+fn replacement_affects_alias(alias: &Installation, destination: &Path, replacement: &Path) -> bool {
+    let Some(after) =
+        package::resolve_link_after_replacement(&alias.path, destination, replacement)
+    else {
         return false;
     };
-    let Ok(target) = fs::read_link(alias) else {
+    let Ok(before) = alias.path.canonicalize() else {
         return false;
     };
-    let mut crosses = false;
-    package::resolve_link(parent, &target, |part| {
-        crosses |= part == referent;
-        true
+    let Ok(after) = after else {
+        return true;
+    };
+    if before == after {
+        return false;
+    }
+    !package::revision(&before, alias.shape).is_ok_and(|revision| {
+        package::revision(&after, alias.shape).is_ok_and(|next| next == revision)
     })
-    .is_ok()
-        && crosses
 }
 
 fn migration_order(entries: Vec<&Entry>) -> Vec<usize> {

@@ -210,10 +210,20 @@ impl Change {
     ) -> Result<()> {
         let staged = staging.join(&self.entry_name);
         if !self.committed {
-            if identity(staging)?.is_some() {
-                if self.staging_identity.is_some() {
-                    verify_staging(&self.staging, staging, self.staging_identity.as_deref())?;
-                }
+            let stage_exists = match self.staging_identity.as_deref() {
+                Some(expected) => match verify_staging(&self.staging, staging, Some(expected)) {
+                    Ok(exists) => exists,
+                    Err(error) => {
+                        if self.new.is_none() && identity(live)? == self.old {
+                            sync_directory(live.parent().expect("destination has a parent"))?;
+                            self.queue_cleanup(db)?;
+                        }
+                        return Err(error);
+                    }
+                },
+                None => identity(staging)?.is_some(),
+            };
+            if stage_exists {
                 if identity(&staged)? != self.new {
                     if !self.verify(live, &staged, false)? {
                         return Err(self.conflict(&staged)?.into());
@@ -574,6 +584,59 @@ mod tests {
                 .get::<_, i64>(0))?,
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_disable_unlocks_only_when_the_original_link_is_live() -> Result<()> {
+        for original_is_live in [true, false] {
+            let root = tempfile::tempdir()?;
+            let live = root.path().join("skill");
+            let staging = root.path().join(".stage");
+            fs::create_dir(&staging)?;
+            symlink("library-copy", &live)?;
+            let old = identity(&live)?;
+            let staging_identity = identity(&staging)?;
+            if !original_is_live {
+                fs::rename(&live, staging.join("skill"))?;
+            }
+            let saved_stage = root.path().join(".saved-stage");
+            fs::rename(&staging, &saved_stage)?;
+            fs::create_dir(&staging)?;
+            fs::write(staging.join("keep"), "replacement")?;
+            let db = Connection::open_in_memory()?;
+            initialize(&db)?;
+            db.execute(
+                "INSERT INTO journal (path, staging, old_entry, entry_name, staging_identity)
+                 VALUES (?, ?, ?, ?, ?)",
+                params![
+                    bytes(&live),
+                    bytes(&staging),
+                    old,
+                    b"skill",
+                    staging_identity
+                ],
+            )?;
+
+            let failures = recover(&db)?;
+            assert_eq!(failures.len(), 1);
+            assert!(
+                failures[0]
+                    .1
+                    .to_string()
+                    .contains("Could not verify the staging directory")
+            );
+            assert_eq!(fs::read_to_string(staging.join("keep"))?, "replacement");
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM journal", [], |row| row
+                    .get::<_, i64>(0))?,
+                i64::from(!original_is_live)
+            );
+            assert_eq!(identity(&live)? == old, original_is_live);
+            if !original_is_live {
+                assert_eq!(identity(&saved_stage.join("skill"))?, old);
+            }
+        }
         Ok(())
     }
 

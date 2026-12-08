@@ -132,6 +132,76 @@ fn failed_alias_preserves_its_referent_and_independent_entries_migrate() -> Resu
 }
 
 #[test]
+fn unchecked_alias_keeps_its_version_when_a_referent_is_selected() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.pack(".agents/skills", "review", "Original")?;
+    let alternate = fixture.pack(".claude/skills", "review", "Alternate")?;
+    let alias_dir = fixture.home.join(".pi/agent/skills");
+    fs::create_dir_all(&alias_dir)?;
+    let alias = alias_dir.join("review");
+    symlink(&original, &alias)?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let entries = &group(&snapshot, "review").entries;
+    let variant = library.import(entries.iter().find(|e| e.source.path == alternate).unwrap())?;
+    let original_entry = entries.iter().find(|e| e.source.path == original).unwrap();
+    let report = library.migrate(
+        std::slice::from_ref(original_entry),
+        Choice::UseVariant(variant.id),
+        false,
+    )?;
+    assert_eq!(report.changed, 0);
+    assert!(!original.is_symlink());
+    assert!(
+        report.notes[0]
+            .message
+            .get(Language::English)
+            .contains(alias.to_str().unwrap())
+    );
+    assert!(fs::read_to_string(alias.join("SKILL.md"))?.contains("Original"));
+    Ok(())
+}
+
+#[test]
+fn failed_alias_checks_resolution_even_with_unchanged_package_content() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let bridge = fixture.pack(".agents/skills", "bridge", "Bridge")?;
+    let original = fixture.pack(".agents/skills", "review", "Original")?;
+    let alias_dir = fixture.home.join(".pi/agent/skills");
+    fs::create_dir_all(&alias_dir)?;
+    let alias = alias_dir.join("review");
+    symlink(bridge.join("../review"), &alias)?;
+    let direct_dir = fixture.home.join("custom");
+    fs::create_dir(&direct_dir)?;
+    let direct = direct_dir.join("review");
+    symlink(&original, &direct)?;
+    let mut library = fixture.open()?;
+    library.add_root("Custom", &direct_dir)?;
+    let db = rusqlite::Connection::open(library.data_dir().join("library.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER reject_alias BEFORE INSERT ON migrations
+         WHEN CAST(NEW.path AS TEXT) LIKE '%/.pi/agent/skills/review'
+         BEGIN SELECT RAISE(ABORT, 'test alias failure'); END;",
+    )?;
+    let snapshot = library.snapshot()?;
+    let selections: Vec<_> = snapshot
+        .suggested_migrations()
+        .into_iter()
+        .filter(|entry| entry.source.path != direct)
+        .collect();
+    assert_eq!(selections.len(), 3);
+    let report = library.migrate(&selections, Choice::KeepVersions, false)?;
+    assert_eq!(report.changed, 1, "{:?}", report.notes);
+    assert!(!bridge.is_symlink());
+    assert!(original.is_symlink());
+    for path in [alias, direct] {
+        assert!(fs::read_to_string(path.join("SKILL.md"))?.contains("Original"));
+    }
+    assert!(report.notes.iter().any(|note| note.path == bridge));
+    Ok(())
+}
+
+#[test]
 fn restores_backup_after_an_interrupted_commit_and_removed_skills_root() -> Result<()> {
     let fixture = Fixture::new()?;
     let original = fixture.pack(".claude/skills", "review", "Original")?;
@@ -244,6 +314,84 @@ fn apply_rechecks_for_an_external_copy_without_creating_the_missing_root() -> Re
     );
     assert!(!fixture.home.join(".pi").exists());
     assert!(external.is_dir());
+    Ok(())
+}
+
+#[test]
+fn apply_rejects_readers_added_after_preview() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let source = fixture.pack("imports", "review", "Library version")?;
+    let shared = fixture.home.join(".agents/skills");
+    fs::create_dir_all(&shared)?;
+    let mut library = fixture.open()?;
+    library.add_root("Import", source.parent().unwrap())?;
+    let snapshot = library.snapshot()?;
+    let variant = library.import(&group(&snapshot, "review").entries[0])?;
+    let plan = library
+        .snapshot()?
+        .plan_links("review", &variant.id, &["Codex".into()], true);
+    let destination = shared.join("review");
+    assert_eq!(plan.changes[0].path, destination);
+    library.add_root("New reader", &shared)?;
+
+    let report = library.apply_links(plan)?;
+    assert_eq!(report.changed, 0);
+    assert!(
+        report.notes[0]
+            .message
+            .get(Language::English)
+            .contains("changed after the preview")
+    );
+    assert!(fs::symlink_metadata(&destination).is_err());
+    let fresh = library
+        .snapshot()?
+        .plan_links("review", &variant.id, &["Codex".into()], true);
+    assert!(
+        fresh.changes[0]
+            .readers
+            .iter()
+            .any(|reader| reader == "New reader")
+    );
+    assert_eq!(library.apply_links(fresh)?.changed, 1);
+    assert!(destination.is_symlink());
+    assert!(source.is_dir());
+    Ok(())
+}
+
+#[test]
+fn apply_keeps_the_preview_readers_for_a_managed_file() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.pack(".claude/skills", "review", "Alternate")?;
+    let pi = fixture.home.join(".pi/agent/skills");
+    fs::create_dir_all(&pi)?;
+    let file = pi.join("review.md");
+    fs::write(&file, description("review", "Original"))?;
+    let mut library = fixture.open()?;
+    library.add_root("Directory reader", &pi)?;
+    let snapshot = library.snapshot()?;
+    let entries = &group(&snapshot, "review").entries;
+    let source = entries
+        .iter()
+        .find(|entry| entry.source.path == file)
+        .unwrap();
+    let alternate = library.import(
+        entries
+            .iter()
+            .find(|entry| entry.source.path != file)
+            .unwrap(),
+    )?;
+    assert_eq!(
+        library
+            .migrate(std::slice::from_ref(source), Choice::KeepVersions, false)?
+            .changed,
+        1
+    );
+    let plan = library
+        .snapshot()?
+        .plan_links("review", &alternate.id, &["Pi".into()], true);
+    assert_eq!(plan.changes[0].readers, ["Pi"]);
+    assert_eq!(library.apply_links(plan)?.changed, 1);
+    assert!(fs::read_to_string(file)?.contains("Alternate"));
     Ok(())
 }
 
