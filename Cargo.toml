@@ -1,0 +1,33 @@
+[package]
+name = "skilldock"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A native desktop library for local Agent Skills"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gpui", "dep:gpui-component", "dep:pulldown-cmark", "dep:pulldown-cmark-to-cmark"]
+
+[[bin]]
+name = "skilldock"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+dirs = "6"
+gpui = { version = "=0.2.2", optional = true }
+gpui-component = { version = "=0.5.1", default-features = false, optional = true }
+pulldown-cmark = { version = "0.13", default-features = false, optional = true }
+pulldown-cmark-to-cmark = { version = "23", optional = true }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustix = { version = "1", features = ["fs"] }
+serde_yaml_ng = "0.10"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+
+[patch.crates-io]
+# GPUI's tar dependency uses the old Linux ENOATTR alias removed in libc 0.2.190.
+xattr = { path = "vendor/xattr" }
