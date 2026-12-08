@@ -1,3 +1,9 @@
+//! Adoption of discovered installations into the library.
+//!
+//! Migration copies the package, records a backup, then replaces the original
+//! entry with a link to the library copy. Alias links must be migrated before
+//! the paths they resolve through, otherwise their content changes silently.
+
 use crate::i18n::{LocalizedContext, LocalizedText as Text};
 
 use std::{
@@ -19,14 +25,32 @@ use crate::{
 
 use super::{Choice, Entry, Library, Report, Variant, guard_root, record_deployment};
 
-/// Progress through the preparation and link replacement work for a migration.
+/// Progress through the preparation and link replacement work for a
+/// migration.
+///
+/// Preparation counts every selection, including ones that will fail before
+/// their link is touched; application counts include those skipped failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MigrationProgress {
-    Preparing { processed: usize, total: usize },
-    Applying { processed: usize, total: usize },
+    /// Copying and validating packages into the library.
+    Preparing {
+        /// Selections prepared so far.
+        processed: usize,
+        /// Total selections.
+        total: usize,
+    },
+    /// Replacing source entries with links to their library copies.
+    Applying {
+        /// Selections applied so far, including skipped failures.
+        processed: usize,
+        /// Total selections.
+        total: usize,
+    },
 }
 
 impl Library {
+    /// Re-reads a selected installation from a fresh scan and verifies that
+    /// its path, identity, link, name, and shape are unchanged.
     fn current_entry<'a>(&self, selection: &Entry, scan: &'a Scan) -> Result<&'a Installation> {
         let source = scan
             .installations
@@ -53,6 +77,15 @@ impl Library {
         Ok(source)
     }
 
+    /// Returns an existing variant with the same name and digest, or copies
+    /// the selected package into the library and registers it.
+    ///
+    /// Hidden invariants:
+    /// - the source digest is rechecked before and after the copy;
+    /// - the staging directory lives under `data/skills`, so the final rename
+    ///   stays on the same filesystem and is atomic;
+    /// - the variant row is inserted only after the package is synced, and an
+    ///   unregistered package is removed if the insert fails.
     fn ensure_variant(
         &mut self,
         selection: &Entry,
@@ -136,12 +169,14 @@ impl Library {
         Ok(variant)
     }
 
+    /// Copies one installation into the library without changing its source.
     pub fn import(&mut self, selection: &Entry) -> Result<Variant> {
         let scan = self.scan()?;
         let mut known = self.variants()?;
         self.ensure_variant(selection, &scan, &mut known)
     }
 
+    /// Migrates the selected installations, using each source's own package.
     pub fn migrate(
         &mut self,
         selections: &[Entry],
@@ -151,8 +186,17 @@ impl Library {
         self.migrate_with_progress(selections, choice, finish_first_run, |_| {})
     }
 
-    /// Reports preparation and application progress. Application counts include
-    /// locations that already failed during preparation and require no link change.
+    /// Migrates selections while reporting preparation and application
+    /// progress. Application counts include locations that failed during
+    /// preparation and therefore needed no link change.
+    ///
+    /// Hidden invariants:
+    /// - every selected source is snapshotted before any path is changed, so
+    ///   an alias later in the list still resolves its original target;
+    /// - aliases are ordered before their referents;
+    /// - a selection whose referent is also selected and would change the
+    ///   alias's visible package is rejected instead of silently retargeted;
+    /// - failures are per-selection notes; the rest of the batch proceeds.
     pub fn migrate_with_progress(
         &mut self,
         selections: &[Entry],
@@ -243,6 +287,13 @@ impl Library {
         Ok(report)
     }
 
+    /// Replaces one source entry with a link to `variant`, after copying the
+    /// original into `data/backups`.
+    ///
+    /// Hidden invariant: the backup is kept when the original cannot be
+    /// verified after a failure; otherwise it is removed so a failed attempt
+    /// leaves no clutter. The migration row, deployment row, and link swap are
+    /// committed together through the journal.
     fn adopt(&mut self, entry: &Entry, variant: &Variant, scan: &Scan) -> Result<()> {
         let source = self.current_entry(entry, scan)?;
         ensure!(
@@ -267,6 +318,8 @@ impl Library {
         );
         let id = uuid::Uuid::new_v4().to_string();
         let backups = self.environment.data.join("backups");
+        // `rand_bytes(0)` makes the backup directory name exactly the
+        // migration id; restore reconstructs the path from that id.
         let backup = tempfile::Builder::new()
             .prefix(&id)
             .rand_bytes(0)
@@ -356,6 +409,11 @@ impl Library {
         }
     }
 
+    /// Restores a migration backup to its original location.
+    ///
+    /// The original root must still be scanned and unblocked. If something
+    /// occupies the path, it must be the managed link this migration created;
+    /// an external entry blocks the restore rather than being overwritten.
     pub fn restore(&mut self, id: &str) -> Result<()> {
         let entry = self
             .history()?
@@ -419,6 +477,12 @@ impl Library {
     }
 }
 
+/// Validates a link that is about to be restored.
+///
+/// `parent` is an anchored `/proc/self/fd` handle, so a leading `..` must
+/// traverse the real parent rather than the handle's synthetic parent. A link
+/// that resolves through the destination itself is rejected, and the restored
+/// link's target must already exist.
 fn validate_restore_link(parent: &Path, destination: &Path, link: &Path) -> Result<()> {
     // Resolve logical components from the opened directory. A leading ".." should
     // traverse its real parent, not the parent of its /proc/self/fd handle.
@@ -448,6 +512,11 @@ fn validate_restore_link(parent: &Path, destination: &Path, link: &Path) -> Resu
     Ok(())
 }
 
+/// Whether replacing `destination` with `replacement` changes what `alias`
+/// resolves to or reads.
+///
+/// A resolution error after the replacement counts as a change: breaking an
+/// alias is not safe merely because the old content was unreadable.
 fn replacement_affects_alias(alias: &Installation, destination: &Path, replacement: &Path) -> bool {
     let Some(after) =
         package::resolve_link_after_replacement(&alias.path, destination, replacement)
@@ -468,6 +537,12 @@ fn replacement_affects_alias(alias: &Installation, destination: &Path, replaceme
     })
 }
 
+/// Orders entries so every symlink source is migrated before the source it
+/// resolves through.
+///
+/// Cycles and unreadable links cannot be ordered; those entries are appended
+/// in input order. Adoption rechecks all references anyway, so this ordering
+/// only prevents avoidable intermediate breakage while a batch runs.
 fn migration_order(entries: Vec<&Entry>) -> Vec<usize> {
     let aliases: BTreeMap<_, _> = entries
         .iter()
@@ -514,6 +589,8 @@ fn migration_order(entries: Vec<&Entry>) -> Vec<usize> {
         }
     }
     // A source changed during ordering can invalidate the graph. Adoption still rechecks it.
+    // Unorderable aliases are placed before unorderable direct entries so an
+    // alias is still attempted before the referent it could depend on.
     for (index, entry) in entries.iter().enumerate() {
         if order[index] == usize::MAX {
             order[index] = next + index + entries.len() * usize::from(entry.source.link.is_none());

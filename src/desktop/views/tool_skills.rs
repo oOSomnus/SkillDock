@@ -1,3 +1,6 @@
+//! Tool-filtered skill list: partitions skills into enabled and available for
+//! one tool and offers the appropriate action.
+
 use gpui::{Context, Div, ParentElement, Styled, div};
 use gpui_component::{Disableable, Sizable, Size};
 use skilldock::{i18n::Language, library::SkillGroup};
@@ -5,17 +8,34 @@ use skilldock::{i18n::Language, library::SkillGroup};
 use super::{Desktop, Filter, Palette, Panel, control, key, section_text, subtle};
 use crate::desktop::Tab;
 
+/// Deployment state of one skill as seen by one tool.
 #[derive(Clone, Copy)]
 enum ToolSkill<'a> {
-    Managed { shared: bool },
+    /// A readable link managed by SkillDock; `shared` means other tools read
+    /// the same folder.
+    Managed {
+        /// Whether more than one tool reads the linked directory.
+        shared: bool,
+    },
+    /// A readable copy not managed by SkillDock.
     External,
+    /// An entry exists but cannot be read.
     Unreadable,
+    /// No entry; one library variant can be enabled (its id).
     Available(&'a str),
+    /// No entry and multiple library variants exist.
     ChooseVersion,
+    /// No entry and no readable library variant.
     DamagedLibrary,
 }
 
 impl<'a> ToolSkill<'a> {
+    /// Derives the state for `group` from its scanned entries.
+    ///
+    /// Hidden invariant: an external readable copy wins over a managed one,
+    /// because the tool would read the external copy, and the UI must not
+    /// claim the managed link is in effect. Several readable library variants
+    /// force an explicit choice.
     fn for_group(group: &'a SkillGroup, tool: &str) -> Self {
         let mut installed = false;
         let mut readable = false;
@@ -53,10 +73,12 @@ impl<'a> ToolSkill<'a> {
         }
     }
 
+    /// Whether the tool currently reads this skill.
     fn enabled(self) -> bool {
         matches!(self, Self::Managed { .. } | Self::External)
     }
 
+    /// Returns the state label, action label, and whether to warn.
     fn copy(self, language: Language) -> (&'static str, &'static str, bool) {
         match self {
             Self::Managed { shared: true } => (
@@ -99,6 +121,11 @@ impl<'a> ToolSkill<'a> {
 }
 
 impl Desktop {
+    /// Renders enabled and not-enabled sections for `tool`, with a direct
+    /// action when the result is unambiguous.
+    ///
+    /// An action that can affect more than the selected tool (a shared folder)
+    /// is routed through the normal link confirmation.
     pub(super) fn tool_skill_list(
         &self,
         groups: &[&SkillGroup],
@@ -209,6 +236,8 @@ impl Desktop {
             }))
     }
 
+    /// Returns the tool name when the current filter makes this group require
+    /// an explicit version choice.
     pub(super) fn tool_choosing_version(&self, group: &SkillGroup) -> Option<&str> {
         let Filter::Harness(tool) = &self.filter else {
             return None;

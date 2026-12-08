@@ -1,3 +1,10 @@
+//! GPUI desktop application state and event handling.
+//!
+//! The library lives behind a mutex because SQLite and filesystem work run on
+//! the background executor. UI state is only mutated on the main thread, and
+//! every background result carries the `work_epoch` it was started with so a
+//! stale result cannot overwrite newer work.
+
 mod preview;
 mod theme;
 mod views;
@@ -21,41 +28,60 @@ use skilldock::{
     },
 };
 
+// Application key bindings; the actions are handled by the root view.
 actions!(skilldock, [Find, Save, Reload]);
 
+/// How often the opened library is rescanned while the window is visible.
 const SCAN_INTERVAL: Duration = Duration::from_secs(15);
 
+/// The document currently shown in the detail pane.
 #[derive(Clone, Debug, PartialEq)]
 enum Selection {
+    /// A library variant id.
     Library(String),
+    /// A source entry path.
     Source(PathBuf),
 }
 
+/// Detail pane tabs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Tab {
+    /// Rendered Markdown.
     Read,
+    /// Raw document editor.
     Edit,
+    /// Per-tool deployment state.
     Deploy,
+    /// Sources, library versions, and deletion controls.
     Sources,
 }
 
+/// State of the migration preview.
 #[derive(Clone, Debug)]
 struct Migration {
+    /// Entries offered for migration.
     entries: Vec<Entry>,
+    /// Paths the user selected.
     checked: BTreeSet<PathBuf>,
+    /// Version selection strategy.
     choice: Choice,
+    /// Whether this run finishes the initial setup.
     first_run: bool,
+    /// Group being reviewed, if this is a per-skill migration.
     group: Option<String>,
+    /// Parent batch to return to after reviewing one group.
     batch: Option<Box<Migration>>,
 }
 
 impl Migration {
+    /// Toggles one path's selection.
     fn set_checked(&mut self, path: PathBuf) {
         if !self.checked.remove(&path) {
             self.checked.insert(path);
         }
     }
 
+    /// Returns the selected entries.
     fn chosen(&self) -> Vec<Entry> {
         self.entries
             .iter()
@@ -65,42 +91,64 @@ impl Migration {
     }
 }
 
+/// Background progress shown in the migration footer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MigrationStatus {
+    /// The migration worker is running.
     Running(MigrationProgress),
+    /// The migration committed and the snapshot is being rebuilt.
     Refreshing,
 }
 
+/// Which page fills the main area next to the skill list.
 #[derive(Default)]
 enum Panel {
+    /// Normal skill detail view.
     #[default]
     Detail,
+    /// Migration preview.
     Migration(Migration),
+    /// Tools and folders overview.
     Targets,
+    /// Add-folder form; the stored path comes from the folder picker.
     AddRoot(Option<PathBuf>),
+    /// Link change confirmation; `bulk` marks a multi-skill operation.
     Link {
+        /// Changes to confirm.
         plan: LinkPlan,
+        /// Bulk operation context, if any.
         bulk: Option<BulkLinkPreview>,
     },
+    /// Delete confirmation.
     Delete(DeletePlan),
+    /// Restorable migration history.
     History,
+    /// Scan and operation notices.
     Issues,
 }
 
+/// Describes a bulk link preview.
 struct BulkLinkPreview {
+    /// Tool filter, or `None` for all detected tools.
     tool: Option<String>,
+    /// Whether the preview enables or disables links.
     enable: bool,
 }
 
+/// Sidebar filter.
 #[derive(Default, PartialEq)]
 enum Filter {
+    /// All skills.
     #[default]
     All,
+    /// Only groups with a name conflict.
     Conflicts,
+    /// Skills visible to one tool.
     Harness(String),
 }
 
 impl Filter {
+    /// Whether `group` belongs in the current filter.
     fn includes(&self, group: &SkillGroup) -> bool {
         match self {
             Self::All => true,
@@ -116,40 +164,80 @@ impl Filter {
     }
 }
 
+/// The root view and all UI state.
 pub struct Desktop {
+    /// Lazily opened library. The mutex serializes background jobs and keeps
+    /// SQLite access on one worker at a time.
     engine: Arc<Mutex<Option<Library>>>,
+    /// Library data directory, shown in the tools page.
     data: PathBuf,
+    /// Last received snapshot.
     snapshot: Snapshot,
+    /// Number of distinct migratable paths, for the status bar.
     pending_migrations: usize,
+    /// Live migration progress, if a migration is running.
     migration_status: Option<MigrationStatus>,
+    /// Whether the first successful refresh has completed.
     initialized: bool,
+    /// Current appearance preference.
     appearance: Appearance,
+    /// Current interface language.
     language: Language,
+    /// Whether a background job is in flight; blocks conflicting actions.
     busy: bool,
+    /// Incremented for every background job; results from older epochs are
+    /// dropped.
     work_epoch: u64,
+    /// Selected skill name.
     group: Option<String>,
+    /// Selected document within the skill.
     selection: Option<Selection>,
+    /// Document loaded for the current selection.
     document: Option<Document>,
+    /// Parsed preview of the loaded document.
     rendered: Option<preview::Preview>,
+    /// Active detail tab.
     tab: Tab,
+    /// Active main panel.
     panel: Panel,
+    /// Active sidebar filter.
     filter: Filter,
+    /// Selected skill names in bulk mode; `None` when bulk mode is off.
     bulk_selection: Option<BTreeSet<String>>,
+    /// Whether the filter picker is expanded.
     show_filters: bool,
+    /// Sidebar search input.
     search: Entity<InputState>,
+    /// Markdown editor input.
     editor: Entity<InputState>,
+    /// Custom tool-name input.
     harness_field: Entity<InputState>,
+    /// Custom folder-path input.
     path_field: Entity<InputState>,
+    /// Bumped whenever the add-folder form opens, invalidating older picker
+    /// results.
     add_folder_visit: u64,
+    /// Picker request currently awaiting a result.
     folder_picker_visit: Option<u64>,
+    /// Status-bar message and whether it is a warning.
     notice: Option<(Text, bool)>,
+    /// Last background scan error.
     scan_error: Option<Text>,
+    /// Outcome of the last bulk operation.
     report: Report,
+    /// Background rescan loop; kept alive for the window's lifetime.
     _scan_task: Task<()>,
+    /// Input and appearance subscriptions; dropped with the view.
     _subscriptions: Vec<Subscription>,
 }
 
 impl Desktop {
+    /// Builds the view, wires input subscriptions, and starts the periodic
+    /// scan loop.
+    ///
+    /// The scan loop only runs when the view is initialized and idle; it
+    /// captures the current `work_epoch` and skips applying a result if the
+    /// user started another job in the meantime.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         theme::apply(Appearance::System, window, cx);
         let language = Language::system();
@@ -245,6 +333,13 @@ impl Desktop {
         this
     }
 
+    /// Runs one library job on the background executor and applies its result
+    /// on the main thread.
+    ///
+    /// Hidden invariants: only one job runs at a time; a new job bumps
+    /// `work_epoch`, so a late result cannot mutate state after a newer
+    /// action; the library is opened lazily inside the worker, which keeps
+    /// startup fast and moves environment resolution off the UI thread.
     fn work<T: Send + 'static>(
         &mut self,
         window: &Window,
@@ -289,6 +384,11 @@ impl Desktop {
         .detach();
     }
 
+    /// Reloads settings and a snapshot from the library.
+    ///
+    /// During first run, or while a modal operation is open, the snapshot is
+    /// only recorded; the panel is rebuilt afterward so it keeps the current
+    /// user selections.
     fn refresh(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.work(
             window,
@@ -328,6 +428,12 @@ impl Desktop {
         );
     }
 
+    /// Applies a periodic scan result unless the user is editing or a
+    /// confirmation panel is open.
+    ///
+    /// The selected revision is compared after the update: if the document
+    /// changed on disk, its preview and editor text are dropped rather than
+    /// showing stale content.
     fn receive_background_scan(
         &mut self,
         result: Result<Snapshot>,
@@ -371,6 +477,7 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Persists and applies a new appearance preference.
     fn choose_appearance(
         &mut self,
         appearance: Appearance,
@@ -391,6 +498,7 @@ impl Desktop {
         );
     }
 
+    /// Persists and applies a new language.
     fn choose_language(&mut self, language: Language, window: &Window, cx: &mut Context<Self>) {
         if self.language == language {
             return;
@@ -407,6 +515,8 @@ impl Desktop {
         );
     }
 
+    /// Switches the interface language, including widget placeholders and the
+    /// component library locale.
     fn apply_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
         if self.language == language {
             return;
@@ -421,6 +531,8 @@ impl Desktop {
         });
     }
 
+    /// Replaces the snapshot and drops the current document so it cannot be
+    /// shown against new state.
     fn receive_snapshot(&mut self, snapshot: Snapshot) {
         self.document = None;
         self.rendered = None;
@@ -428,11 +540,18 @@ impl Desktop {
         self.update_snapshot(snapshot);
     }
 
+    /// Updates status-bar counters from a snapshot without replacing it.
     fn record_scan(&mut self, snapshot: &Snapshot) {
         self.pending_migrations = snapshot.pending_migration_count();
         self.scan_error = None;
     }
 
+    /// Installs a new snapshot and repairs selections that disappeared.
+    ///
+    /// Hidden invariants: a removed tool filter resets to `All` and closes a
+    /// bulk link preview; bulk selection is intersected with visible groups;
+    /// the selected skill and document fall back to the first available item;
+    /// the edit tab is only valid for library variants.
     fn update_snapshot(&mut self, snapshot: Snapshot) {
         self.snapshot = snapshot;
         if let Filter::Harness(tool) = &self.filter
@@ -467,6 +586,8 @@ impl Desktop {
         }
     }
 
+    /// Changes the sidebar filter, clearing bulk selection and closing the
+    /// filter picker.
     fn set_filter(&mut self, filter: Filter) {
         if self.filter != filter {
             self.filter = filter;
@@ -475,6 +596,7 @@ impl Desktop {
         self.show_filters = false;
     }
 
+    /// Returns the selected skill group.
     fn group(&self) -> Option<&SkillGroup> {
         self.snapshot
             .groups
@@ -482,6 +604,8 @@ impl Desktop {
             .find(|group| Some(&group.name) == self.group.as_ref())
     }
 
+    /// Returns the revision of the selected document as recorded by the
+    /// snapshot, used to detect an external change after a rescan.
     fn selected_document_revision(&self) -> Option<blake3::Hash> {
         let group = self.group()?;
         match self.selection.as_ref()? {
@@ -503,6 +627,8 @@ impl Desktop {
         }
     }
 
+    /// Keeps the current selection if it still exists, otherwise selects the
+    /// first variant or entry in the group.
     fn normalize_selection(&mut self) {
         let current = self.selection.as_ref();
         self.selection = self.group().and_then(|group| {
@@ -531,10 +657,15 @@ impl Desktop {
         });
     }
 
+    /// Opens a skill from the sidebar.
     fn change_group(&mut self, name: String, window: &Window, cx: &mut Context<Self>) {
         self.open_skill(name, None, window, cx);
     }
 
+    /// Opens a skill and optionally a specific tab.
+    ///
+    /// Conflicted skills default to the sources tab, where the conflict can be
+    /// resolved.
     fn open_skill(
         &mut self,
         name: String,
@@ -562,6 +693,10 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Loads the selected document in the background.
+    ///
+    /// A source entry is captured before spawning so a concurrent snapshot
+    /// cannot swap the selection under the job.
     fn load_selected(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.document = None;
         self.rendered = None;
@@ -592,6 +727,7 @@ impl Desktop {
         );
     }
 
+    /// Displays a loaded document in both the preview and the editor.
     fn show_document(&mut self, document: Document, window: &mut Window, cx: &mut Context<Self>) {
         self.rendered = Some(preview::Preview::new(document.body()));
         self.editor.update(cx, |input, cx| {
@@ -600,6 +736,7 @@ impl Desktop {
         self.document = Some(document);
     }
 
+    /// Whether the editor has unsaved changes against the loaded document.
     fn dirty(&self, cx: &Context<Self>) -> bool {
         self.tab == Tab::Edit
             && self
@@ -608,10 +745,15 @@ impl Desktop {
                 .is_some_and(|document| self.editor.read(cx).value().as_ref() != document.text)
     }
 
+    /// Whether the window may close now; used by the window close handler.
     pub(super) fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
         !self.busy && self.may_leave(cx)
     }
 
+    /// Whether navigation away from the editor is safe.
+    ///
+    /// Refuses and posts a notice when there are unsaved changes; the caller
+    /// must not change state in that case.
     fn may_leave(&mut self, cx: &mut Context<Self>) -> bool {
         if self.dirty(cx) {
             self.notice = Some((
@@ -628,6 +770,10 @@ impl Desktop {
         }
     }
 
+    /// Saves the editor contents to the selected library variant.
+    ///
+    /// The revision captured when the document was opened is passed to the
+    /// library, which rejects the write if the file changed externally.
     fn save(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.dirty(cx) {
             return;
@@ -675,6 +821,7 @@ impl Desktop {
         );
     }
 
+    /// Discards unsaved edits by reloading the selected document.
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -683,6 +830,7 @@ impl Desktop {
         self.load_selected(window, cx);
     }
 
+    /// Switches detail tabs, refusing to leave unsaved edits.
     fn change_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || (self.tab != tab && !self.may_leave(cx)) {
             return;
@@ -695,6 +843,10 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Shows a main panel, refusing to leave unsaved edits.
+    ///
+    /// Opening the add-folder form bumps `add_folder_visit`, so a folder
+    /// picker result from a previous visit is ignored.
     fn open_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.may_leave(cx) {
             return;
@@ -710,6 +862,10 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Builds a migration preview for one group or for all suggested entries.
+    ///
+    /// Directories are checked by default; existing symlinks are not, because
+    /// migrating them changes what their target link implies.
     fn show_migration(
         &mut self,
         first_run: bool,
@@ -756,6 +912,7 @@ impl Desktop {
         });
     }
 
+    /// Rescans and opens the migration preview for newly discovered skills.
     fn review_pending(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.may_leave(cx) {
             return;
@@ -771,6 +928,11 @@ impl Desktop {
         );
     }
 
+    /// Starts the selected migration and polls its progress.
+    ///
+    /// Progress is published through a shared mutex because the library job
+    /// cannot touch view state; the poller stops when the epoch changes or the
+    /// job clears `migration_status`.
     fn run_migration(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Panel::Migration(plan) = &self.panel else {
             return;
@@ -842,6 +1004,7 @@ impl Desktop {
         .detach();
     }
 
+    /// Dismisses the first-run migration prompt without migrating.
     fn skip_first_run(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.work(
             window,
@@ -858,6 +1021,7 @@ impl Desktop {
         );
     }
 
+    /// Copies an installation into the library and selects the new variant.
     fn import(&mut self, entry: Entry, window: &Window, cx: &mut Context<Self>) {
         self.work(
             window,
@@ -874,6 +1038,7 @@ impl Desktop {
         );
     }
 
+    /// Opens a confirmation panel for toggling one variant in `targets`.
     fn plan_links(&mut self, targets: Vec<String>, enable: bool, cx: &mut Context<Self>) {
         let (Some(group), Some(Selection::Library(id))) = (&self.group, &self.selection) else {
             return;
@@ -883,6 +1048,10 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Opens a bulk link preview for the selected skills.
+    ///
+    /// The target set depends on the filter: all detected tools, one tool, or
+    /// nothing for the conflict filter.
     fn plan_bulk_links(&mut self, enable: bool, cx: &mut Context<Self>) {
         if self.busy || !matches!(self.panel, Panel::Detail) || !self.may_leave(cx) {
             return;
@@ -911,6 +1080,7 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Applies the link plan currently shown in the confirmation panel.
     fn apply_links(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Panel::Link { plan, bulk } = &self.panel else {
             return;
@@ -920,6 +1090,11 @@ impl Desktop {
         }
     }
 
+    /// Applies a one-tool link plan directly when it only affects that tool,
+    /// otherwise opens the normal confirmation panel.
+    ///
+    /// This keeps the common enable/disable action to a single click while
+    /// still forcing review for shared directories.
     fn apply_tool_links(
         &mut self,
         plan: LinkPlan,
@@ -942,6 +1117,7 @@ impl Desktop {
         }
     }
 
+    /// Applies a link plan in the background and shows the resulting report.
     fn run_link_plan(
         &mut self,
         plan: LinkPlan,
@@ -970,6 +1146,7 @@ impl Desktop {
         );
     }
 
+    /// Builds a delete plan and opens the confirmation panel.
     fn plan_delete(&mut self, target: DeleteTarget, window: &Window, cx: &mut Context<Self>) {
         self.work(
             window,
@@ -981,6 +1158,7 @@ impl Desktop {
         );
     }
 
+    /// Applies the confirmed deletion and reports its outcome.
     fn apply_delete(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Panel::Delete(plan) = &self.panel else {
             return;
@@ -1017,6 +1195,11 @@ impl Desktop {
         );
     }
 
+    /// Installs a post-operation snapshot and selects the resulting state.
+    ///
+    /// A selected source that is now managed switches to its library variant.
+    /// Any notes or pending cleanup open the issues panel instead of the
+    /// detail view.
     fn accept_report(
         &mut self,
         report: Report,
@@ -1050,6 +1233,10 @@ impl Desktop {
         self.notice = Some((notice(self.report.changed), has_notices));
     }
 
+    /// Opens the platform folder picker and fills the path field.
+    ///
+    /// Visit counters discard a result that arrives after the form was
+    /// reopened or closed; picker errors fall back to manual path entry.
     fn choose_folder(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.folder_picker_visit.is_some() || !matches!(self.panel, Panel::AddRoot(_)) {
             return;
@@ -1107,6 +1294,10 @@ impl Desktop {
         .detach();
     }
 
+    /// Registers the entered folder and rescans.
+    ///
+    /// The picker's canonical path is used only while the text field still
+    /// shows exactly that picked value; otherwise the typed text wins.
     fn add_folder(&mut self, window: &Window, cx: &mut Context<Self>) {
         let name = self.harness_field.read(cx).value().trim().to_owned();
         let entered = self.path_field.read(cx).value();
@@ -1134,6 +1325,7 @@ impl Desktop {
         );
     }
 
+    /// Restores a migration backup to its original location.
     fn restore(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
         self.work(
             window,
@@ -1152,6 +1344,7 @@ impl Desktop {
         );
     }
 
+    /// Selects a document from the sources list and returns to the read tab.
     fn source_selected(&mut self, selection: Selection, window: &Window, cx: &mut Context<Self>) {
         if !self.may_leave(cx) {
             return;
@@ -1163,6 +1356,7 @@ impl Desktop {
     }
 }
 
+/// Formats a path relative to the user's home directory when possible.
 fn display_path(path: &Path) -> String {
     if let Some(home) = dirs::home_dir()
         && let Ok(relative) = path.strip_prefix(home)
@@ -1172,14 +1366,17 @@ fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Search box placeholder for `language`.
 fn search_placeholder(language: Language) -> &'static str {
     language.text("Search skills", "搜索技能名称或描述")
 }
 
+/// Tool-name placeholder for `language`.
 fn tool_placeholder(language: Language) -> &'static str {
     language.text("For example, Claude Code", "例如 Claude Code")
 }
 
+/// Applies the language to the component library's built-in widgets.
 fn apply_widget_locale(language: Language) {
     gpui_component::set_locale(language.text("en", "zh-CN"));
 }

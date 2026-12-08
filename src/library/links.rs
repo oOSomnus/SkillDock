@@ -1,3 +1,9 @@
+//! Linking library variants into tool skill directories.
+//!
+//! A plan is pure data. It records the expected path identity and reader set,
+//! so applying can reject a filesystem or configuration change that happened
+//! between preview and confirmation.
+
 use crate::i18n::{LocalizedContext, LocalizedText as Text};
 
 use std::{
@@ -18,26 +24,38 @@ use crate::{
 
 use super::{Entry, Library, Report, SkillGroup, Snapshot, Variant, guard_root, record_deployment};
 
+/// One planned link update.
 #[derive(Clone, Debug)]
 pub struct LinkChange {
+    /// Skill name, shown in the confirmation view.
     pub skill_name: String,
+    /// Link path in the tool directory.
     pub path: PathBuf,
+    /// Tools that read this path, including aliases that depend on it.
     pub readers: Vec<String>,
+    /// Root the path belongs to.
     root: PathBuf,
+    /// Variant currently linked here, if any.
     previous: Option<String>,
+    /// Variant that should be linked after applying; `None` disables.
     next: Option<String>,
+    /// Shape of the existing or new link target.
     shape: Shape,
+    /// Filesystem identity expected at apply time.
     stamp: Option<String>,
 }
 
 impl LinkChange {
+    /// Whether applying this change creates or replaces a link.
     pub fn enabling(&self) -> bool {
         self.next.is_some()
     }
+    /// Whether an existing managed link is retargeted.
     pub fn replacing(&self) -> bool {
         self.next.is_some() && self.previous.is_some()
     }
 
+    /// Recomputes the readers visible from `root` for this path.
     fn readers_in(&self, root: &Root) -> Vec<String> {
         let depth = self
             .path
@@ -49,13 +67,18 @@ impl LinkChange {
     }
 }
 
+/// A set of link changes plus problems that prevented some of them.
 #[derive(Clone, Debug, Default)]
 pub struct LinkPlan {
+    /// Changes to apply.
     pub changes: Vec<LinkChange>,
+    /// Problems the user must resolve or acknowledge.
     pub notes: Vec<Diagnostic>,
 }
 
 impl LinkPlan {
+    /// Adds readers of aliases that resolve through a changed path, then
+    /// normalizes notes so an unchanged plan compares equal across previews.
     fn with_affected_readers(mut self, scan: &Scan) -> Self {
         let aliases = link_alias_readers(scan, &self.changes);
         for change in &mut self.changes {
@@ -70,6 +93,10 @@ impl LinkPlan {
 }
 
 impl Library {
+    /// Applies each planned link independently, collecting failures.
+    ///
+    /// Alias readers are recomputed from a fresh scan, and every change
+    /// rechecks its own identity and reader set inside `apply_link`.
     pub fn apply_links(&mut self, plan: LinkPlan) -> Result<Report> {
         let scan = self.scan()?;
         let aliases = link_alias_readers(&scan, &plan.changes);
@@ -85,6 +112,16 @@ impl Library {
         Ok(report)
     }
 
+    /// Applies one change after revalidating everything the preview observed.
+    ///
+    /// Hidden invariants:
+    /// - the root must still be present and unblocked;
+    /// - the path identity and complete reader set must be unchanged;
+    /// - an existing managed link must still point at `previous`;
+    /// - replacing a link with an external same-name source is refused, since
+    ///   another tool might already resolve that source;
+    /// - the link is created through the journal and the deployment row is
+    ///   written in the same transaction.
     fn apply_link(
         &mut self,
         change: &LinkChange,
@@ -186,6 +223,8 @@ impl Library {
         )
         .map(|_| ())
     }
+    /// Verifies that `path` is still the managed link recorded for `variant`
+    /// and `shape`.
     pub(super) fn check_managed(&self, path: &Path, variant: &str, shape: Shape) -> Result<()> {
         let row = self
             .db
@@ -212,6 +251,10 @@ impl Library {
 }
 
 impl Snapshot {
+    /// Plans one requested state for a single skill and library version.
+    ///
+    /// Returns an empty plan when the skill or version disappeared between
+    /// the snapshot and the click.
     pub fn plan_links(
         &self,
         name: &str,
@@ -237,7 +280,11 @@ impl Snapshot {
         plan.with_affected_readers(&self.scan)
     }
 
-    /// Plans one requested state for the selected skills in the given tools.
+    /// Plans one requested state (enable or disable) for every selected skill
+    /// in the given tools.
+    ///
+    /// Notes are prefixed with the skill name so the bulk preview stays
+    /// attributable when several skills share a problem.
     pub fn plan_bulk_links(
         &self,
         names: &BTreeSet<String>,
@@ -265,6 +312,12 @@ impl Snapshot {
         plan.with_affected_readers(&self.scan)
     }
 
+    /// Resolves enabled/disabled state for a bulk enable request.
+    ///
+    /// Each target may already read an external copy, an unreadable
+    /// deployment, or a different version; only targets with a single
+    /// readable library version are planned automatically. Otherwise a note
+    /// asks the user to resolve the skill manually.
     fn plan_bulk_enabling(&self, group: &SkillGroup, targets: &[String]) -> LinkPlan {
         let mut plan = LinkPlan::default();
         let mut missing = Vec::new();
@@ -329,6 +382,12 @@ impl Snapshot {
         plan
     }
 
+    /// Plans enabling `variant` for the given tools.
+    ///
+    /// A tool already reading a different version of the same skill has its
+    /// managed link retargeted. A tool with an external same-name copy is
+    /// reported instead: enabling would shadow or conflict with that copy.
+    /// Shared roots are processed first so later targets reuse them.
     fn plan_enabling(&self, group: &SkillGroup, variant: &Variant, targets: &[String]) -> LinkPlan {
         let name = group.name.as_str();
         let variant_id = variant.id.as_str();
@@ -470,7 +529,8 @@ impl Snapshot {
         plan
     }
 
-    /// Plans to remove all managed links for a skill that are read by this tool.
+    /// Plans to remove all managed links for a skill that are read by this
+    /// tool, leaving links for other tools in shared directories intact.
     pub fn plan_tool_disable(&self, name: &str, target: &str) -> LinkPlan {
         self.groups
             .iter()
@@ -481,6 +541,10 @@ impl Snapshot {
             })
     }
 
+    /// Plans disabling links for a skill, optionally restricted to one variant.
+    ///
+    /// A tool that still reads an unmanaged external copy produces a note:
+    /// disabling the managed link would not remove what the tool sees.
     fn plan_disabling<'a>(
         &self,
         group: &SkillGroup,
@@ -531,6 +595,11 @@ impl Snapshot {
         plan
     }
 
+    /// Picks the root to write when a tool has several candidates.
+    ///
+    /// Prefers an available root with exactly one reader, then the smallest
+    /// reader set, then path order, so a shared directory is only used when
+    /// the tool has no private directory.
     fn preferred_root(&self, harness: &str) -> Option<&Root> {
         self.scan
             .roots
@@ -547,7 +616,11 @@ impl Snapshot {
     }
 }
 
-// A symlink in another tool's root can depend on the destination, even if it is currently broken.
+/// Finds readers of symlinks that resolve through one of the changed paths.
+///
+/// Hidden invariant: an alias can depend on a destination even when it is
+/// currently broken, so resolution is lexical and does not require the path to
+/// exist. Changing the destination would change or break what that tool reads.
 fn link_alias_readers(scan: &Scan, changes: &[LinkChange]) -> BTreeMap<PathBuf, BTreeSet<String>> {
     let mut readers: BTreeMap<_, BTreeSet<_>> = changes
         .iter()
@@ -569,6 +642,7 @@ fn link_alias_readers(scan: &Scan, changes: &[LinkChange]) -> BTreeMap<PathBuf, 
     readers
 }
 
+/// Merges alias readers into a change's reader list, keeping it sorted.
 fn include_alias_readers(readers: &mut Vec<String>, aliases: Option<&BTreeSet<String>>) {
     if let Some(aliases) = aliases {
         readers.extend(aliases.iter().cloned());
@@ -577,6 +651,7 @@ fn include_alias_readers(readers: &mut Vec<String>, aliases: Option<&BTreeSet<St
     }
 }
 
+/// Iterates installations that expose `name` to at least one of `readers`.
 fn same_name_sources<'a>(
     name: &'a str,
     readers: &'a [String],
@@ -589,6 +664,7 @@ fn same_name_sources<'a>(
     })
 }
 
+/// Builds the note shown when an external copy blocks a deployment.
 fn external_notice(source: &Installation) -> Diagnostic {
     Diagnostic {
         path: source.path.clone(),
@@ -602,6 +678,8 @@ fn external_notice(source: &Installation) -> Diagnostic {
     }
 }
 
+/// Builds a link change from a scanned entry, using the recorded deployment
+/// shape when the link is broken.
 fn change_for_entry(group: &SkillGroup, entry: &Entry, next: Option<String>) -> LinkChange {
     LinkChange {
         skill_name: group.name.clone(),

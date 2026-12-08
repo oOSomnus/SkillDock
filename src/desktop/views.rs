@@ -1,3 +1,6 @@
+//! Layout of the main window: header, sidebar, status bar, and shared
+//! low-level UI helpers used by the operation panels.
+
 mod bulk_selection;
 mod detail;
 mod operations;
@@ -22,6 +25,7 @@ use skilldock::{
 use super::{Desktop, Filter, Find, Panel, Reload, Save, display_path, theme::*};
 
 impl Render for Desktop {
+    /// Composes the whole window and binds the application-level shortcuts.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let narrow = window.viewport_size().width < px(925.);
@@ -65,6 +69,8 @@ impl Render for Desktop {
 }
 
 impl Desktop {
+    /// Title bar with the logo, appearance switch, language toggle, rescan,
+    /// tools, and add-folder actions.
     fn header(&self, cx: &Context<Self>) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -138,6 +144,7 @@ impl Desktop {
             )
     }
 
+    /// Segmented control for System, Light, and Dark appearance.
     fn appearance_switch(&self, palette: &Palette, cx: &Context<Self>) -> Div {
         let language = self.language;
         div()
@@ -193,6 +200,8 @@ impl Desktop {
             )
     }
 
+    /// Search field, filter picker, bulk controls, and the filtered skill
+    /// list. In tool-filter mode the list is grouped by deployment state.
     fn sidebar(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -312,6 +321,7 @@ impl Desktop {
             .child(list)
     }
 
+    /// Expandable filter picker with All, conflicts, and detected tools.
     fn filters(&self, cx: &Context<Self>) -> Div {
         let language = self.language;
         let names = self.snapshot.present_targets();
@@ -355,6 +365,7 @@ impl Desktop {
             }))
     }
 
+    /// One skill row with its compact state label.
     fn skill_row(&self, group: &SkillGroup, cx: &Context<Self>) -> impl IntoElement {
         let language = self.language;
         let conflict = group.conflict();
@@ -387,6 +398,7 @@ impl Desktop {
         self.skill_list_row(group, self.skill_button(group, state, conflict, cx), cx)
     }
 
+    /// The clickable button inside a skill row, showing name and state.
     fn skill_button(
         &self,
         group: &SkillGroup,
@@ -446,6 +458,7 @@ impl Desktop {
             )
     }
 
+    /// Bottom status bar: current notice, pending migrations, and issue count.
     fn status(&self, cx: &Context<Self>) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -562,6 +575,7 @@ impl Desktop {
             )
     }
 
+    /// Renders the panel selected in [`Panel`].
     fn main_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match &self.panel {
             Panel::Detail => self.detail(window, cx).into_any_element(),
@@ -578,6 +592,7 @@ impl Desktop {
     }
 }
 
+/// Draws the SkillDock logo: a folded document inside an open dock.
 fn skilldock_icon(palette: &Palette) -> impl IntoElement {
     let ink = color(palette.accent);
     canvas(
@@ -620,6 +635,7 @@ fn skilldock_icon(palette: &Palette) -> impl IntoElement {
     .bg(color(palette.selection))
 }
 
+/// Formats a one-based library version label.
 fn library_version(language: Language, number: usize) -> String {
     match language {
         Language::English => format!("Library version {number}"),
@@ -627,10 +643,12 @@ fn library_version(language: Language, number: usize) -> String {
     }
 }
 
+/// Builds a stable element id from a string.
 fn key(name: String) -> ElementId {
     ElementId::Name(name.into())
 }
 
+/// Standard toolbar button geometry.
 fn control(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id)
         .label(label)
@@ -639,6 +657,7 @@ fn control(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
         .text_size(px(13.))
 }
 
+/// Primary action button with a disabled appearance that stays readable.
 fn primary(
     palette: &Palette,
     id: impl Into<ElementId>,
@@ -660,6 +679,7 @@ fn primary(
         })
 }
 
+/// Page title text style.
 fn title_text(value: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(25.))
@@ -668,6 +688,7 @@ fn title_text(value: impl Into<SharedString>) -> Div {
         .child(value.into())
 }
 
+/// Section heading text style.
 fn section_text(value: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(15.))
@@ -675,6 +696,7 @@ fn section_text(value: impl Into<SharedString>) -> Div {
         .child(value.into())
 }
 
+/// Muted secondary text.
 fn subtle(palette: &Palette, value: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(13.))
@@ -682,10 +704,12 @@ fn subtle(palette: &Palette, value: impl Into<SharedString>) -> Div {
         .child(value.into())
 }
 
+/// Single-line, truncated monospace path.
 fn path_label(palette: &Palette, path: String) -> Div {
     path_text(palette, path).truncate()
 }
 
+/// Wrapping monospace path.
 fn path_text(palette: &Palette, path: String) -> Div {
     div()
         .text_size(px(12.))
@@ -695,6 +719,7 @@ fn path_text(palette: &Palette, path: String) -> Div {
         .child(path)
 }
 
+/// Small status tag; `warning` switches to the warning palette.
 fn tag(palette: &Palette, label: impl Into<SharedString>, warning: bool) -> Div {
     div()
         .flex_shrink_0()
@@ -715,6 +740,7 @@ fn tag(palette: &Palette, label: impl Into<SharedString>, warning: bool) -> Div 
         .child(label.into())
 }
 
+/// A titled row with an optional path, used in lists and previews.
 fn item(palette: &Palette, title: impl Into<SharedString>, path: String) -> Div {
     div()
         .flex()
@@ -741,6 +767,7 @@ fn item(palette: &Palette, title: impl Into<SharedString>, path: String) -> Div 
         )
 }
 
+/// A diagnostic row: localized message plus the affected path.
 fn issue(palette: &Palette, language: Language, diagnostic: &Diagnostic) -> Div {
     div()
         .flex()
@@ -759,6 +786,7 @@ fn issue(palette: &Palette, language: Language, diagnostic: &Diagnostic) -> Div 
         })
 }
 
+/// Scrollable content area with standard page padding.
 fn scroll(id: &'static str) -> gpui::Stateful<Div> {
     div()
         .id(id)
@@ -770,6 +798,7 @@ fn scroll(id: &'static str) -> gpui::Stateful<Div> {
         .py_4()
 }
 
+/// Standard panel layout: title header, content, and fixed footer.
 fn page(
     palette: &Palette,
     title: impl Into<SharedString>,

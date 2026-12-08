@@ -1,3 +1,9 @@
+//! Package inspection, hashing, and copying.
+//!
+//! A package is either a skill directory or a single Markdown document.
+//! Revisions are content hashes used as optimistic locks: they must change
+//! whenever something a reader can observe changes, and stay stable otherwise.
+
 use crate::i18n::{LocalizedContext, LocalizedText as Text};
 
 use std::{
@@ -14,14 +20,24 @@ use anyhow::{Result, bail, ensure};
 
 use crate::discovery::Shape;
 
+/// The document every directory package must contain.
 pub(crate) const SKILL_FILE: &str = "SKILL.md";
+/// Upper bound for one document, so a bogus package cannot exhaust memory.
 const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
 
+/// The parts of the YAML front matter SkillDock reads.
 pub(crate) struct Metadata {
+    /// Declared skill name; see [`valid_name`].
     pub name: String,
+    /// Optional human-readable summary.
     pub description: String,
 }
 
+/// Returns whether `name` is a portable skill name: 1-64 bytes of lowercase
+/// ASCII letters, digits, and single interior hyphens.
+///
+/// The name becomes a path component under tool roots, so separators, dots,
+/// case variants, and whitespace are rejected.
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -33,6 +49,10 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+/// Opens `path` as a regular file without following a final symlink.
+///
+/// `NONBLOCK` keeps a FIFO from hanging the open; the `is_file` check then
+/// rejects everything that is not a regular file.
 pub(crate) fn regular_file(path: &Path) -> Result<File> {
     use rustix::fs::{Mode, OFlags, open};
 
@@ -57,6 +77,10 @@ pub(crate) fn regular_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Reads a UTF-8 document of at most [`DOCUMENT_LIMIT`] bytes.
+///
+/// Reads one byte past the limit so a document of exactly the limit stays
+/// valid while anything larger is rejected.
 pub(crate) fn read_document(path: &Path) -> Result<String> {
     let mut text = String::new();
     regular_file(path)?
@@ -74,6 +98,11 @@ pub(crate) fn read_document(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+/// Splits the optional YAML front matter from the Markdown body.
+///
+/// Returns `None` unless the first line is `---` and a later line closes it.
+/// A UTF-8 BOM and CRLF line endings are accepted; the delimiters themselves
+/// are not part of either returned slice.
 pub(crate) fn document_parts(text: &str) -> Option<(&str, &str)> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let (marker, remainder) = text.split_once('\n')?;
@@ -90,6 +119,8 @@ pub(crate) fn document_parts(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Parses `name` (required) and `description` (optional) from the front
+/// matter. Other fields are ignored.
 pub(crate) fn parse_metadata(text: &str) -> Result<Metadata> {
     let (frontmatter, _) = document_parts(text).localized(Text::new(
         "YAML front matter is missing",
@@ -113,10 +144,18 @@ pub(crate) fn parse_metadata(text: &str) -> Result<Metadata> {
     })
 }
 
+/// Hashes a package for change detection and linking.
+///
+/// Symlinks are validated: every link and the `SKILL.md` document must
+/// resolve inside a directory package.
 pub(crate) fn revision(source: &Path, shape: Shape) -> Result<blake3::Hash> {
     package_revision(source, shape, true)
 }
 
+/// Hashes a package for deletion confirmation without validating links.
+///
+/// Deletion must still work when a package contains a broken or outward link,
+/// because SkillDock would otherwise be unable to remove that entry.
 pub(crate) fn deletion_revision(source: &Path, shape: Shape) -> Result<blake3::Hash> {
     let info = fs::symlink_metadata(source)?;
     ensure!(
@@ -129,6 +168,8 @@ pub(crate) fn deletion_revision(source: &Path, shape: Shape) -> Result<blake3::H
     package_revision(source, shape, false)
 }
 
+/// Shared revision implementation. `validate_links` additionally enforces
+/// that `SKILL.md` and all symlinks stay inside a directory package.
 fn package_revision(source: &Path, shape: Shape, validate_links: bool) -> Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
     match shape {
@@ -157,6 +198,16 @@ fn package_revision(source: &Path, shape: Shape, validate_links: bool) -> Result
     Ok(hasher.finalize())
 }
 
+/// Adds one filesystem entry to the package hash.
+///
+/// Hidden invariants:
+/// - children are visited in sorted order, so the digest does not depend on
+///   directory order;
+/// - directory mode bits are ignored, but file executable bits are hashed
+///   because tools may execute package scripts;
+/// - a symlink is hashed by its raw target bytes, never by resolved content;
+/// - every entry is a length-prefixed record, so moving bytes between a name
+///   and its content cannot produce the same digest.
 fn visit_pack(
     root: &Path,
     path: &Path,
@@ -209,6 +260,12 @@ fn visit_pack(
     Ok(())
 }
 
+/// Resolves `link` against `base` in a lexical walk.
+///
+/// `allow` is called for every intermediate path and can reject traversal;
+/// at most 40 symlinks are followed. This is deliberately not
+/// `canonicalize`: callers can observe and veto paths a link would traverse,
+/// including paths that no longer exist.
 pub(crate) fn resolve_link(
     base: &Path,
     link: &Path,
@@ -217,6 +274,11 @@ pub(crate) fn resolve_link(
     resolve_link_with(base, link, allow, symlink_target)
 }
 
+/// Resolves `alias` as if the symlink at `destination` pointed at
+/// `replacement`.
+///
+/// Returns `None` when the walk never reaches `destination`, so the caller can
+/// distinguish "replacement is irrelevant" from "resolution failed".
 pub(crate) fn resolve_link_after_replacement(
     alias: &Path,
     destination: &Path,
@@ -239,6 +301,7 @@ pub(crate) fn resolve_link_after_replacement(
     affected.then_some(resolved)
 }
 
+/// Returns the raw target when `path` is a symlink, `None` otherwise.
 fn symlink_target(path: &Path) -> io::Result<Option<PathBuf>> {
     if fs::symlink_metadata(path)?.is_symlink() {
         Ok(Some(fs::read_link(path)?))
@@ -247,12 +310,21 @@ fn symlink_target(path: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
+/// Testable core of [`resolve_link`]; `read_link` supplies symlink targets so
+/// callers can simulate a filesystem change.
+///
+/// Hidden invariants:
+/// - `..` and a trailing slash require the current path to be a directory,
+///   matching kernel path resolution;
+/// - `allow` is checked after every component, including the root;
+/// - the link budget prevents cycles.
 fn resolve_link_with(
     base: &Path,
     link: &Path,
     mut allow: impl FnMut(&Path) -> bool,
     mut read_link: impl FnMut(&Path) -> io::Result<Option<PathBuf>>,
 ) -> io::Result<PathBuf> {
+    /// Walks one path fragment, resolving links as they are encountered.
     fn walk(
         current: &mut PathBuf,
         path: &Path,
@@ -294,6 +366,8 @@ fn resolve_link_with(
         Ok(())
     }
 
+    /// Requires `path` to resolve to a directory, matching the kernel's
+    /// treatment of `..` and a trailing slash.
     fn require_directory(path: &Path) -> io::Result<()> {
         if !fs::metadata(path)?.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
@@ -306,6 +380,10 @@ fn resolve_link_with(
     Ok(current)
 }
 
+/// Hashes a regular file's executable bits and contents as one record.
+///
+/// The contents go through a nested hasher first, so file bytes cannot be
+/// confused with the framing of later records.
 fn hash_file(hasher: &mut blake3::Hasher, path: &Path, relative: &Path) -> Result<()> {
     let mut file = regular_file(path)?;
     hash_record(hasher, b'f', relative, file.metadata()?.mode() & 0o777);
@@ -315,17 +393,25 @@ fn hash_file(hasher: &mut blake3::Hasher, path: &Path, relative: &Path) -> Resul
     Ok(())
 }
 
+/// Writes a `(kind, relative path, mode)` record with fixed-width kind and
+/// mode fields.
 fn hash_record(hasher: &mut blake3::Hasher, kind: u8, relative: &Path, mode: u32) {
     hasher.update(&[kind]);
     hash_field(hasher, relative.as_os_str().as_bytes());
     hasher.update(&mode.to_le_bytes());
 }
 
+/// Writes a length-prefixed byte field, making record boundaries unambiguous.
 fn hash_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }
 
+/// Copies one package entry, preserving symlinks and permission bits.
+///
+/// Files are opened with `create_new`, so a copy never overwrites existing
+/// data. Files and directories are fsynced; a directory's modes are applied
+/// after its children so the copy can still write into it.
 pub(crate) fn clone_entry(source: &Path, destination: &Path) -> Result<()> {
     let info = fs::symlink_metadata(source)?;
     if info.is_symlink() {
@@ -363,6 +449,7 @@ pub(crate) fn clone_entry(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Lists a directory's children in sorted order for deterministic walking.
 fn children(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = fs::read_dir(directory)?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -371,6 +458,7 @@ fn children(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Fsyncs a directory so prior creates, renames, and unlinks are durable.
 pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())

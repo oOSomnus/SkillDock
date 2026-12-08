@@ -1,3 +1,5 @@
+//! Integration tests for discovery, migration, linking, deletion, and restore.
+
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
@@ -11,12 +13,16 @@ use skilldock::{
     library::{Appearance, Choice, DeleteTarget, Library, MigrationProgress, SkillGroup, Snapshot},
 };
 
+/// A temporary home directory with a library rooted inside it.
 struct Fixture {
+    /// Owns the temporary directory for the duration of a test.
     _directory: tempfile::TempDir,
+    /// Fake user home used by [`Environment::under`].
     home: PathBuf,
 }
 
 impl Fixture {
+    /// Creates an empty fake home.
     fn new() -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let home = directory.path().canonicalize()?.join("home");
@@ -27,10 +33,12 @@ impl Fixture {
         })
     }
 
+    /// Opens a library under the fake home.
     fn open(&self) -> Result<Library> {
         Library::open(Environment::under(self.home.clone(), None))
     }
 
+    /// Creates a skill package with a generated front matter document.
     fn pack(&self, root: &str, name: &str, content: &str) -> Result<PathBuf> {
         let pack = self.home.join(root).join(name);
         fs::create_dir_all(&pack)?;
@@ -39,10 +47,12 @@ impl Fixture {
     }
 }
 
+/// Builds a minimal valid `SKILL.md` with `name` and `body`.
 fn description(name: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: Example skill\n---\n\n# {body}\n")
 }
 
+/// Returns the named group, panicking when a test expectation is missing.
 fn group<'a>(snapshot: &'a Snapshot, name: &str) -> &'a SkillGroup {
     snapshot
         .groups
@@ -51,6 +61,7 @@ fn group<'a>(snapshot: &'a Snapshot, name: &str) -> &'a SkillGroup {
         .unwrap()
 }
 
+/// First run migrates only initial skills; later scans offer new ones.
 #[test]
 fn later_scans_find_and_migrate_new_skills_after_first_run() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -94,6 +105,8 @@ fn later_scans_find_and_migrate_new_skills_after_first_run() -> Result<()> {
     Ok(())
 }
 
+/// Progress reports failed preparation in both phases and never reports a
+/// link that was not created.
 #[test]
 fn migration_progress_counts_failed_preparation_and_successful_links() -> Result<()> {
     use MigrationProgress::{Applying, Preparing};
@@ -174,6 +187,7 @@ fn migration_progress_counts_failed_preparation_and_successful_links() -> Result
     Ok(())
 }
 
+/// Skipping first run does not hide skills found before or after it.
 #[test]
 fn skipping_first_run_leaves_existing_and_later_skills_eligible() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -198,6 +212,7 @@ fn skipping_first_run_leaves_existing_and_later_skills_eligible() -> Result<()> 
     Ok(())
 }
 
+/// Deleting one version removes only its managed links and keeps history.
 #[test]
 fn deletes_one_version_and_its_links_without_losing_migration_history() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -253,6 +268,7 @@ fn deletes_one_version_and_its_links_without_losing_migration_history() -> Resul
     Ok(())
 }
 
+/// A selected link is deleted without touching its target or sibling files.
 #[test]
 fn deletes_only_the_selected_external_entry() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -297,6 +313,7 @@ fn deletes_only_the_selected_external_entry() -> Result<()> {
     Ok(())
 }
 
+/// A path visible through overlapping roots reports every reader.
 #[test]
 fn source_delete_preview_includes_all_readers_of_an_overlapping_path() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -324,6 +341,7 @@ fn source_delete_preview_includes_all_readers_of_an_overlapping_path() -> Result
     Ok(())
 }
 
+/// A FIFO blocks deletion but not reading or editing the document.
 #[test]
 fn fifo_blocks_source_deletion_without_hiding_its_document_revision() -> Result<()> {
     use rustix::fs::{CWD, Mode, mkfifoat};
@@ -359,6 +377,8 @@ fn fifo_blocks_source_deletion_without_hiding_its_document_revision() -> Result<
     Ok(())
 }
 
+/// A committed deletion with failed cleanup reports the staging path and is
+/// completed by the next snapshot.
 #[test]
 fn committed_deletion_reports_pending_staging_until_recovery() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -391,6 +411,7 @@ fn committed_deletion_reports_pending_staging_until_recovery() -> Result<()> {
     Ok(())
 }
 
+/// A deletion plan is rejected after content, link, or identity changes.
 #[test]
 fn deletion_rechecks_contents_links_and_path_identity() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -442,6 +463,7 @@ fn deletion_rechecks_contents_links_and_path_identity() -> Result<()> {
     Ok(())
 }
 
+/// A failed link cleanup leaves the version readable and retries safely.
 #[test]
 fn interrupted_link_cleanup_preserves_the_version_and_can_be_retried() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -484,6 +506,8 @@ fn interrupted_link_cleanup_preserves_the_version_and_can_be_retried() -> Result
     Ok(())
 }
 
+/// Aliases migrate before the entries they resolve through, so their visible
+/// content does not change mid-batch.
 #[test]
 fn migrates_aliases_before_redirecting_their_referents() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -530,6 +554,8 @@ fn migrates_aliases_before_redirecting_their_referents() -> Result<()> {
     Ok(())
 }
 
+/// A failed alias keeps its referent untouched while unrelated entries still
+/// migrate.
 #[test]
 fn failed_alias_preserves_its_referent_and_independent_entries_migrate() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -564,6 +590,7 @@ fn failed_alias_preserves_its_referent_and_independent_entries_migrate() -> Resu
     Ok(())
 }
 
+/// An unselected alias blocks a referent migration that would change it.
 #[test]
 fn unchecked_alias_keeps_its_version_when_a_referent_is_selected() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -595,6 +622,7 @@ fn unchecked_alias_keeps_its_version_when_a_referent_is_selected() -> Result<()>
     Ok(())
 }
 
+/// Alias resolution is checked even when the package digest did not change.
 #[test]
 fn failed_alias_checks_resolution_even_with_unchanged_package_content() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -634,6 +662,8 @@ fn failed_alias_checks_resolution_even_with_unchanged_package_content() -> Resul
     Ok(())
 }
 
+/// A committed migration is recoverable even after its skills root was
+/// removed.
 #[test]
 fn restores_backup_after_an_interrupted_commit_and_removed_skills_root() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -672,6 +702,8 @@ fn restores_backup_after_an_interrupted_commit_and_removed_skills_root() -> Resu
     Ok(())
 }
 
+/// Package-local symlinks survive migration and restore, and restore recreates
+/// a removed root directory.
 #[test]
 fn migration_and_restore_preserve_local_links_and_recreate_the_root() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -708,6 +740,7 @@ fn migration_and_restore_preserve_local_links_and_recreate_the_root() -> Result<
     Ok(())
 }
 
+/// A link that leaves the package and re-enters it is still rejected.
 #[test]
 fn rejects_a_package_link_that_passes_through_another_directory() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -724,6 +757,8 @@ fn rejects_a_package_link_that_passes_through_another_directory() -> Result<()> 
     Ok(())
 }
 
+/// An external copy appearing after preview fails the apply and does not
+/// create a missing tool root.
 #[test]
 fn apply_rechecks_for_an_external_copy_without_creating_the_missing_root() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -750,6 +785,7 @@ fn apply_rechecks_for_an_external_copy_without_creating_the_missing_root() -> Re
     Ok(())
 }
 
+/// A reader added after preview invalidates the planned reader set.
 #[test]
 fn apply_rejects_readers_added_after_preview() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -791,6 +827,8 @@ fn apply_rejects_readers_added_after_preview() -> Result<()> {
     Ok(())
 }
 
+/// Tool-specific link changes cover every version and recheck readers that
+/// depend on the changed path.
 #[test]
 fn tool_link_changes_cover_versions_and_recheck_affected_tools() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -861,6 +899,8 @@ fn tool_link_changes_cover_versions_and_recheck_affected_tools() -> Result<()> {
     Ok(())
 }
 
+/// Bulk enable and disable plan all selected skills across detected tools,
+/// leaving unrelated skills untouched.
 #[test]
 fn bulk_links_apply_to_selected_skills_across_detected_tools() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -950,6 +990,8 @@ fn bulk_links_apply_to_selected_skills_across_detected_tools() -> Result<()> {
     Ok(())
 }
 
+/// Bulk disable previews shared-folder readers and rejects a destination that
+/// changed after preview.
 #[test]
 fn bulk_tool_disable_previews_shared_readers_and_keeps_stale_positions_safe() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -999,6 +1041,7 @@ fn bulk_tool_disable_previews_shared_readers_and_keeps_stale_positions_safe() ->
     Ok(())
 }
 
+/// A managed single-file deployment keeps the preview reader set when applied.
 #[test]
 fn apply_keeps_the_preview_readers_for_a_managed_file() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1036,6 +1079,8 @@ fn apply_keeps_the_preview_readers_for_a_managed_file() -> Result<()> {
     Ok(())
 }
 
+/// A blocked tool root is skipped and an external same-name copy in any
+/// reader blocks the plan.
 #[test]
 fn preview_skips_a_blocked_pi_root_and_checks_all_shared_readers() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1069,6 +1114,7 @@ fn preview_skips_a_blocked_pi_root_and_checks_all_shared_readers() -> Result<()>
     Ok(())
 }
 
+/// A broken directory link whose name ends in `.md` can still be disabled.
 #[test]
 fn disables_a_broken_directory_link_with_a_file_like_name() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1095,6 +1141,8 @@ fn disables_a_broken_directory_link_with_a_file_like_name() -> Result<()> {
     Ok(())
 }
 
+/// `synced` is reserved only inside Claude Code's built-in skills root, not in
+/// a custom root registered for the same tool.
 #[test]
 fn claude_reserves_synced_only_in_its_builtin_root() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1118,6 +1166,7 @@ fn claude_reserves_synced_only_in_its_builtin_root() -> Result<()> {
     Ok(())
 }
 
+/// Pi is present with an executable on `PATH` or a config directory.
 #[test]
 fn pi_is_detected_from_an_executable_or_a_config_directory() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1145,6 +1194,7 @@ fn pi_is_detected_from_an_executable_or_a_config_directory() -> Result<()> {
     Ok(())
 }
 
+/// Import and migration remove their private copies when registration fails.
 #[test]
 fn unsuccessful_import_and_migration_clean_up_their_private_copies() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1173,6 +1223,7 @@ fn unsuccessful_import_and_migration_clean_up_their_private_copies() -> Result<(
     Ok(())
 }
 
+/// When rollback cannot remove a backup, the error names the preserved path.
 #[test]
 fn reports_the_backup_path_if_cleanup_after_rollback_fails() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1218,6 +1269,7 @@ fn reports_the_backup_path_if_cleanup_after_rollback_fails() -> Result<()> {
     Ok(())
 }
 
+/// Appearance defaults to System and persists across library openings.
 #[test]
 fn appearance_defaults_to_system_and_persists_changes() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1237,6 +1289,7 @@ fn appearance_defaults_to_system_and_persists_changes() -> Result<()> {
     Ok(())
 }
 
+/// Language starts unset (follow system) and persists after being chosen.
 #[test]
 fn language_defaults_to_system_and_persists_changes() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1254,6 +1307,8 @@ fn language_defaults_to_system_and_persists_changes() -> Result<()> {
     Ok(())
 }
 
+/// Full lifecycle: shared source and Pi alias migrate, edits propagate through
+/// links, disabling removes the display, and restore recovers both entries.
 #[test]
 fn shared_source_and_pi_alias_migrate_edit_toggle_and_restore() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1347,6 +1402,7 @@ fn shared_source_and_pi_alias_migrate_edit_toggle_and_restore() -> Result<()> {
     Ok(())
 }
 
+/// Conflicts compare entire packages and are resolved by choosing one version.
 #[test]
 fn conflicts_are_detected_using_the_entire_package_and_can_be_resolved() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1402,6 +1458,8 @@ fn conflicts_are_detected_using_the_entire_package_and_can_be_resolved() -> Resu
     Ok(())
 }
 
+/// Custom roots persist, a foreign file winning the race is preserved, and a
+/// save based on an old revision is rejected.
 #[test]
 fn custom_targets_are_persisted_and_foreign_paths_win_races() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1464,6 +1522,8 @@ fn custom_targets_are_persisted_and_foreign_paths_win_races() -> Result<()> {
     Ok(())
 }
 
+/// Outward links, broken links, and blocked roots are reported together,
+/// while readable entries still migrate.
 #[test]
 fn invalid_links_and_unavailable_roots_are_reported_without_changing_sources() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1519,6 +1579,7 @@ fn invalid_links_and_unavailable_roots_are_reported_without_changing_sources() -
     Ok(())
 }
 
+/// A read-only skills root fails migration without changing the original.
 #[test]
 fn migration_in_a_read_only_root_preserves_the_original() -> Result<()> {
     let fixture = Fixture::new()?;

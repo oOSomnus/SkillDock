@@ -1,19 +1,30 @@
+//! English and Simplified Chinese user-facing strings and error context.
+//!
+//! Errors carry both translations through the `anyhow` chain, so one error can
+//! be rendered in either language without re-deriving it.
+
 use std::{borrow::Cow, env, fmt};
 
 use anyhow::{Error, Result};
 
+/// A supported interface language.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Language {
+    /// English.
     #[default]
     English,
+    /// Simplified Chinese.
     Chinese,
 }
 
 impl Language {
+    /// Detects the language from the desktop locale environment.
     pub fn system() -> Self {
         Self::system_locale(|key| env::var(key).ok())
     }
 
+    /// Picks the first supported entry from the POSIX locale variables in
+    /// precedence order (`LC_ALL`, `LC_MESSAGES`, `LANGUAGE`, `LANG`).
     fn system_locale(mut get: impl FnMut(&str) -> Option<String>) -> Self {
         ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"]
             .into_iter()
@@ -22,10 +33,13 @@ impl Language {
             .unwrap_or_default()
     }
 
+    /// Maps a locale string to a supported language, defaulting to English.
     pub fn from_locale(locale: &str) -> Self {
         Self::supported_locale(locale).unwrap_or_default()
     }
 
+    /// Parses a colon-separated locale list; only the language subtag matters,
+    /// so `zh_CN.UTF-8` and `zh-Hans` both select Chinese.
     fn supported_locale(locale: &str) -> Option<Self> {
         locale.split(':').find_map(|entry| {
             match entry.trim().split(['-', '_', '.', '@']).next()? {
@@ -41,6 +55,7 @@ impl Language {
         })
     }
 
+    /// Selects the string for this language.
     pub fn text<'a>(self, english: &'a str, chinese: &'a str) -> &'a str {
         match self {
             Self::English => english,
@@ -48,23 +63,30 @@ impl Language {
         }
     }
 
+    /// Formats a count with an English singular/plural unit and one Chinese
+    /// unit (Chinese does not inflect for number).
     pub fn count(self, count: usize, singular: &str, plural: &str, chinese: &str) -> String {
         let unit = self.text(if count == 1 { singular } else { plural }, chinese);
         format!("{count} {unit}")
     }
 
+    /// Stable identifier stored in the database.
     pub(crate) fn key(self) -> &'static str {
         self.text("en", "zh-CN")
     }
 }
 
+/// One message with English and Chinese renderings.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LocalizedText {
+    /// Rendered for [`Language::English`].
     english: Cow<'static, str>,
+    /// Rendered for [`Language::Chinese`].
     chinese: Cow<'static, str>,
 }
 
 impl LocalizedText {
+    /// Creates a message from both renderings.
     pub fn new(
         english: impl Into<Cow<'static, str>>,
         chinese: impl Into<Cow<'static, str>>,
@@ -75,14 +97,19 @@ impl LocalizedText {
         }
     }
 
+    /// Creates a message that reads the same in every language, used for
+    /// system errors that have no translation.
     pub fn plain(text: String) -> Self {
         Self::new(text.clone(), text)
     }
 
+    /// Returns the rendering for `language`.
     pub fn get(&self, language: Language) -> &str {
         language.text(&self.english, &self.chinese)
     }
 
+    /// Prefixes both renderings with `prefix`, joining with a language-aware
+    /// separator.
     pub fn prefixed(self, prefix: Self) -> Self {
         Self::new(
             format!("{}: {}", prefix.english, self.english),
@@ -90,6 +117,10 @@ impl LocalizedText {
         )
     }
 
+    /// Flattens an error and its causes, preserving localized contexts.
+    ///
+    /// Non-localized causes are repeated verbatim in both languages. The
+    /// outermost cause comes first, matching how the chain is read.
     pub fn from_error(error: &Error) -> Self {
         let mut english = Vec::new();
         let mut chinese = Vec::new();
@@ -113,6 +144,7 @@ impl LocalizedText {
 }
 
 impl fmt::Display for LocalizedText {
+    /// Displays English; the UI always uses [`LocalizedText::get`] instead.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.english)
     }
@@ -120,25 +152,32 @@ impl fmt::Display for LocalizedText {
 
 impl std::error::Error for LocalizedText {}
 
+/// An error with a localized context message, keeping the original cause.
 #[derive(Debug)]
 struct ErrorContext {
+    /// Context shown to the user.
     message: LocalizedText,
+    /// Underlying failure.
     source: Error,
 }
 
 impl fmt::Display for ErrorContext {
+    /// Delegates to the localized message for trait compatibility.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.message.fmt(f)
     }
 }
 
 impl std::error::Error for ErrorContext {
+    /// Exposes the original failure so `anyhow` can walk the full chain.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.source.as_ref())
     }
 }
 
+/// Adds localized context to errors or converts `None` into a localized error.
 pub trait LocalizedContext<T> {
+    /// Attaches a pre-built message.
     fn localized(self, message: LocalizedText) -> Result<T>
     where
         Self: Sized,
@@ -146,10 +185,12 @@ pub trait LocalizedContext<T> {
         self.with_localized(|| message)
     }
 
+    /// Attaches a lazily built message, so formatting only happens on error.
     fn with_localized(self, message: impl FnOnce() -> LocalizedText) -> Result<T>;
 }
 
 impl<T, E: Into<Error>> LocalizedContext<T> for std::result::Result<T, E> {
+    /// Wraps the error with the formatted context while keeping the cause.
     fn with_localized(self, message: impl FnOnce() -> LocalizedText) -> Result<T> {
         self.map_err(|source| {
             ErrorContext {
@@ -162,6 +203,7 @@ impl<T, E: Into<Error>> LocalizedContext<T> for std::result::Result<T, E> {
 }
 
 impl<T> LocalizedContext<T> for Option<T> {
+    /// Converts `None` into the localized error.
     fn with_localized(self, message: impl FnOnce() -> LocalizedText) -> Result<T> {
         self.ok_or_else(|| message().into())
     }
@@ -171,6 +213,7 @@ impl<T> LocalizedContext<T> for Option<T> {
 mod tests {
     use super::*;
 
+    /// Locale parsing recognizes language tags and ignores region/encoding.
     #[test]
     fn selects_language_from_desktop_locale() {
         assert_eq!(Language::from_locale("zh_CN.UTF-8"), Language::Chinese);
@@ -181,6 +224,7 @@ mod tests {
         assert_eq!(Language::from_locale("fr:en:zh_CN"), Language::English);
     }
 
+    /// An explicitly set C/POSIX locale overrides a Chinese LANG value.
     #[test]
     fn explicit_posix_locales_override_lang() {
         let language = |lc_all: &str| {
@@ -196,6 +240,7 @@ mod tests {
         assert_eq!(language(""), Language::Chinese);
     }
 
+    /// Localized contexts survive nesting while machine details stay verbatim.
     #[test]
     fn preserves_localized_context_and_underlying_errors() {
         let result: Result<()> = Err(std::io::Error::other("disk error"))

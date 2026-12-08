@@ -1,3 +1,9 @@
+//! Markdown preview built from GPUI components.
+//!
+//! Lists are rendered as native rows because the component library's Markdown
+//! widget collapses list-item text columns. Everything else is delegated to the
+//! widget after sanitization.
+
 use std::ops::Range;
 
 use gpui::{AnyElement, App, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
@@ -7,24 +13,41 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use super::theme::{Palette, color};
 use gpui_component::ActiveTheme;
 
+/// A parsed document: a sequence of Markdown blocks and native list rows.
 pub(super) struct Preview(Vec<Block>);
 
+/// One rendered block.
 enum Block {
+    /// Markdown rendered by the component library.
     Markdown(SharedString),
+    /// A native list; each row has a marker and nested content.
     List(Vec<(String, Preview)>),
 }
 
+/// Byte ranges of one outer list in the source Markdown.
 struct ListSource {
+    /// Range of the whole list, including its marker.
     range: Range<usize>,
+    /// The list's starting number, or `None` for a bullet list.
     start: Option<u64>,
+    /// Content ranges of the list's items.
     items: Vec<Range<usize>>,
 }
 
 impl Preview {
+    /// Parses `markdown` into native blocks.
     pub(super) fn new(markdown: &str) -> Self {
         Self::parse(markdown, 0)
     }
 
+    /// Recursively splits outer lists into native rows.
+    ///
+    /// Hidden invariants:
+    /// - nesting is capped at 8; deeper content is rendered as one Markdown
+    ///   block to bound recursion;
+    /// - text outside lists stays a Markdown block, preserving one renderer
+    ///   for headings, code, and tables;
+    /// - list item text is sanitized recursively.
     fn parse(markdown: &str, nesting: usize) -> Self {
         if nesting >= 8 {
             return Self(vec![Block::Markdown(safe_markdown(markdown).into())]);
@@ -59,11 +82,16 @@ impl Preview {
         Self(blocks)
     }
 
+    /// Renders the parsed document into one element tree.
     pub(super) fn render(&self, window: &mut Window, cx: &mut App) -> AnyElement {
         let mut key = 0;
         self.render_blocks(&mut key, window, cx)
     }
 
+    /// Renders blocks, using `key` to give each Markdown widget a unique id.
+    ///
+    /// Hidden invariant: `key` must be shared across the whole tree, otherwise
+    /// two list items with identical source text would reuse a widget id.
     fn render_blocks(&self, key: &mut usize, window: &mut Window, cx: &mut App) -> AnyElement {
         let palette = Palette::current(cx);
         let block_id = if cx.theme().is_dark() {
@@ -123,8 +151,12 @@ impl Preview {
     }
 }
 
-// GPUI Component 0.5.1 can collapse the text column of a list item. Render the
-// list rows as native GPUI elements and use its Markdown widget for their contents.
+/// Finds byte ranges of top-level lists and their direct items.
+///
+/// Hidden invariant: only depth-0 lists are extracted; nested lists are left
+/// inside their item's range so [`Preview::parse`] can recurse into them.
+/// Ranges come from the parser's offset iterator, so slicing is always on
+/// valid UTF-8 boundaries.
 fn outer_lists(markdown: &str) -> Vec<ListSource> {
     let mut lists = Vec::new();
     let mut depth = 0;
@@ -158,6 +190,11 @@ fn outer_lists(markdown: &str) -> Vec<ListSource> {
     lists
 }
 
+/// Removes a list item's marker and the indentation of its continuation lines.
+///
+/// A five-space pad after the marker is treated as an indented code block and
+/// keeps one leading space, matching Markdown list semantics. The dedent is
+/// capped at eight spaces so an unusual item cannot strip content.
 fn strip_marker(markdown: &str) -> String {
     let mut lines = markdown.lines();
     let Some(first) = lines.next() else {
@@ -180,10 +217,17 @@ fn strip_marker(markdown: &str) -> String {
     text
 }
 
+/// Parser options shared by sanitization and list extraction.
 fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH
 }
 
+/// Re-serializes Markdown with unsafe constructs neutralized.
+///
+/// Raw HTML becomes inline code, and images and links are dropped so a skill
+/// document cannot load remote content or navigate the preview. If
+/// serialization fails, the original text is wrapped in a fenced code block to
+/// display it verbatim.
 fn safe_markdown(markdown: &str) -> String {
     let events = Parser::new_ext(markdown, options()).filter_map(|event| match event {
         Event::Html(text) | Event::InlineHtml(text) => Some(Event::Code(text)),
@@ -202,6 +246,7 @@ fn safe_markdown(markdown: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Indented code immediately after a list marker survives marker removal.
     #[test]
     fn keeps_indented_code_inside_a_list_item() {
         let document = Preview::new("-     echo hello\n");
@@ -217,6 +262,7 @@ mod tests {
         );
     }
 
+    /// Ordered markers, text, and nested lists are preserved in native rows.
     #[test]
     fn keeps_list_text_and_nesting_in_the_native_preview() {
         let document = Preview::new("# Review\n\n3. First\n   - Nested **item**\n4. Second\n");

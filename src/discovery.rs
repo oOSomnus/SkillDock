@@ -1,3 +1,10 @@
+//! Discovery of skill installations in directories read by agent tools.
+//!
+//! Root paths are canonicalized and merged: several tools often read the same
+//! directory, and each contributes its own layout rules. An installation is
+//! only reported when at least one reader of its root can see that shape at
+//! that depth.
+
 use crate::i18n::LocalizedText as Text;
 
 use std::{
@@ -12,19 +19,34 @@ use rustix::fs::{Access, AtFlags, CWD, accessat};
 
 use crate::package::{SKILL_FILE, parse_metadata, read_document, valid_name};
 
+/// Filesystem locations and the executable search path used to discover
+/// tools. `under` builds a self-contained environment for tests; `current`
+/// overlays process environment variables and XDG directories.
 #[derive(Clone, Debug)]
 pub struct Environment {
+    /// The user's home directory.
     pub home: PathBuf,
+    /// XDG config directory, normally `~/.config`.
     pub config: PathBuf,
+    /// SkillDock's data directory.
     pub data: PathBuf,
+    /// Codex config directory (`CODEX_HOME`).
     pub codex: PathBuf,
+    /// Claude Code config directory (`CLAUDE_CONFIG_DIR`).
     pub claude: PathBuf,
+    /// Home used for Gemini CLI (`GEMINI_CLI_HOME`).
     pub gemini_home: PathBuf,
+    /// Pi agent directory (`PI_CODING_AGENT_DIR`).
     pub pi: PathBuf,
+    /// Executable search path used to detect installed tools.
     pub path: Vec<PathBuf>,
 }
 
 impl Environment {
+    /// Builds the environment from the process environment.
+    ///
+    /// `SKILLDOCK_HOME` overrides every directory, isolating a test or a
+    /// temporary library from the real home directory.
     pub fn current() -> Result<Self> {
         let search_path =
             env::var_os("PATH").map_or_else(Vec::new, |p| env::split_paths(&p).collect());
@@ -53,6 +75,8 @@ impl Environment {
         Ok(environment)
     }
 
+    /// Builds an environment rooted at `home`, optionally overriding the data
+    /// directory. Primarily used by tests and `SKILLDOCK_HOME`.
     pub fn under(home: PathBuf, data: Option<PathBuf>) -> Self {
         Self {
             config: home.join(".config"),
@@ -67,39 +91,60 @@ impl Environment {
     }
 }
 
+/// Reads an environment variable as an absolute directory path; relative
+/// values are ignored so a stray variable cannot redirect discovery.
 fn env_dir(variable: &str) -> Option<PathBuf> {
     env::var_os(variable)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
 }
 
+/// A tool known to read skills, and whether it was detected.
 #[derive(Clone, Debug)]
 pub struct Harness {
+    /// Display name of the tool.
     pub name: String,
+    /// Whether the tool's config directory or executable was found.
     pub present: bool,
 }
 
+/// Whether an installation is a directory package or a single Markdown file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Shape {
+    /// A directory containing `SKILL.md`.
     Directory,
+    /// A standalone `.md` document.
     File,
 }
 
+/// One skill entry found in a tool's skills directory.
 #[derive(Clone, Debug)]
 pub struct Installation {
+    /// Display name, from the front matter when readable, else the entry name.
     pub name: String,
+    /// Description from the front matter.
     pub description: String,
+    /// The entry path as found; may be a symlink.
     pub path: PathBuf,
+    /// Canonical skills directory this entry was found under.
     pub root: PathBuf,
+    /// Canonical package target, or `None` when the entry is a broken link.
     pub target: Option<PathBuf>,
+    /// Raw symlink target, or `None` when the entry is not a symlink.
     pub link: Option<PathBuf>,
+    /// Shape inferred from the target.
     pub shape: Shape,
+    /// Tools that read this entry through the root's layout.
     pub readers: Vec<String>,
+    /// Non-fatal problem with the package or name.
     pub warning: Option<Text>,
+    /// Hash of the document text, used to detect external edits.
     pub document_revision: Option<blake3::Hash>,
 }
 
 impl Installation {
+    /// Returns the `SKILL.md` path for a directory package, or the document
+    /// itself for a file package. `None` when the link is broken.
     pub fn document(&self) -> Option<PathBuf> {
         self.target.as_ref().map(|target| match self.shape {
             Shape::Directory => target.join(SKILL_FILE),
@@ -108,38 +153,54 @@ impl Installation {
     }
 }
 
+/// A path paired with a user-facing scan or operation problem.
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
+    /// Location the message refers to; may be empty for general notices.
     pub path: PathBuf,
+    /// Localized explanation.
     pub message: Text,
 }
 
+/// A user-registered skills directory and the tool name it belongs to.
 #[derive(Clone, Debug)]
 pub struct CustomRoot {
+    /// Tool name supplied by the user.
     pub harness: String,
+    /// Directory to scan; canonicalized during scanning.
     pub path: PathBuf,
 }
 
+/// Where a tool looks for skills inside a root.
+///
+/// `depth` is the maximum directory nesting below the root; `plain_files`
+/// additionally accepts standalone `.md` files directly in the root.
 #[derive(Clone, Copy, Debug)]
 struct Layout {
+    /// Maximum directory nesting a skill may sit at.
     depth: usize,
+    /// Whether standalone `.md` files directly in the root are accepted.
     plain_files: bool,
 }
 
 impl Layout {
+    /// Skills directly inside the root: `skills/<name>/SKILL.md`.
     const DIRECT: Self = Self {
         depth: 1,
         plain_files: false,
     };
+    /// Nested skill folders, up to six directory levels.
     const NESTED: Self = Self {
         depth: 6,
         plain_files: false,
     };
+    /// Nested folders plus standalone Markdown files, as Pi and OpenCode read.
     const LOOSE: Self = Self {
         depth: 6,
         plain_files: true,
     };
 
+    /// Returns whether a package of `shape` at `depth` is visible to this tool.
     fn supports(self, shape: Shape, depth: usize) -> bool {
         match shape {
             Shape::Directory => (1..=self.depth).contains(&depth),
@@ -148,18 +209,32 @@ impl Layout {
     }
 }
 
+/// One canonical skills directory, merged with every tool that reads it.
+///
+/// Hidden invariant: `layouts` has one entry per reader, and scanning walks to
+/// the deepest layout. Installations are then filtered by `readers_for`, so a
+/// depth valid for one tool does not make the entry visible to another.
 #[derive(Clone, Debug)]
 pub struct Root {
+    /// Canonical directory path.
     pub path: PathBuf,
+    /// Tools that read this directory.
     pub readers: Vec<String>,
+    /// Readers SkillDock should create new links for.
     pub preferred: Vec<String>,
+    /// Whether the directory exists and is readable.
     pub available: bool,
+    /// Whether the path is unusable (occupied by a file, missing, or reserved).
     pub blocked: bool,
+    /// Whether this is Claude Code's built-in `skills` directory.
     claude_skills: bool,
+    /// Layout contributed by each reader.
     layouts: BTreeMap<String, Layout>,
 }
 
 impl Root {
+    /// Claude Code manages `skills/synced` itself at its built-in root, so
+    /// SkillDock must never create or remove that entry.
     pub(crate) fn reserves(&self, path: &Path) -> bool {
         self.claude_skills
             && path.parent() == Some(&self.path)
@@ -169,6 +244,7 @@ impl Root {
                 .is_some_and(|name| name.eq_ignore_ascii_case("synced"))
     }
 
+    /// Returns the tools that can read a package of `shape` at `depth`.
     pub(crate) fn readers_for(&self, shape: Shape, depth: usize) -> Vec<String> {
         self.layouts
             .iter()
@@ -178,14 +254,23 @@ impl Root {
     }
 }
 
+/// Result of one discovery pass.
 #[derive(Clone, Debug, Default)]
 pub struct Scan {
+    /// Merged, canonical skill roots.
     pub roots: Vec<Root>,
+    /// Known tools and their detection state.
     pub harnesses: Vec<Harness>,
+    /// Discovered installations, sorted by name then path.
     pub installations: Vec<Installation>,
+    /// Non-fatal problems found during the scan.
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Layouts of the cross-tool Agent Skills directories (`~/.agents/skills`).
+///
+/// The directory is scanned once; each entry here contributes a reader and
+/// its layout to the merged root.
 const SHARED: &[(&str, Layout)] = &[
     ("Amp", Layout::NESTED),
     ("Codex", Layout::NESTED),
@@ -199,13 +284,24 @@ const SHARED: &[(&str, Layout)] = &[
     ("Zed", Layout::DIRECT),
 ];
 
+/// Static description of a tool before its roots are merged.
 struct Definition {
+    /// Display name of the tool.
     name: &'static str,
+    /// Executable name searched for on `PATH`.
     executable: &'static str,
+    /// Directory that indicates the tool is installed.
     config: PathBuf,
+    /// Candidate roots with their layout and preferred flag.
     roots: Vec<(PathBuf, Layout, bool)>,
 }
 
+/// Returns every known tool with the roots it reads.
+///
+/// The boolean marks a root as preferred: the directory SkillDock should write
+/// new links into when that tool is selected. Fallback roots such as
+/// `~/.claude/skills` are scanned but not preferred for tools that only read
+/// them for compatibility.
 fn definitions(environment: &Environment) -> Vec<Definition> {
     let home = &environment.home;
     let config = &environment.config;
@@ -287,6 +383,15 @@ fn definitions(environment: &Environment) -> Vec<Definition> {
     ]
 }
 
+/// Discovers roots, merges readers, and walks every available root.
+///
+/// `custom_roots` come from the database and are treated as present tools.
+/// Roots that overlap the data directory are rejected: the library cannot be
+/// both a source and a destination.
+///
+/// Hidden invariants: a root blocked by a scan problem is reported but not
+/// walked; the Claude reserved-directory flag is set after all roots merge, so
+/// a custom root that canonicalizes to the built-in path inherits it.
 pub(crate) fn scan(environment: &Environment, custom_roots: &[CustomRoot]) -> Scan {
     let mut result = Scan::default();
     let mut roots = BTreeMap::new();
@@ -392,6 +497,8 @@ pub(crate) fn scan(environment: &Environment, custom_roots: &[CustomRoot]) -> Sc
         root.blocked = result.diagnostics[before_scan..]
             .iter()
             .any(|issue| issue.path == root.path);
+        // Only a problem with the root itself blocks it. Issues inside child
+        // entries are reported but leave the rest of the root scannable.
     }
     result
         .installations
@@ -404,6 +511,11 @@ pub(crate) fn scan(environment: &Environment, custom_roots: &[CustomRoot]) -> Sc
     result
 }
 
+/// Adds `path` to the merged root map, or extends the root another tool
+/// already registered.
+///
+/// A path that cannot be canonicalized is recorded as blocked rather than
+/// dropped, so the UI can show the problem and offer a retry.
 fn add_root(
     roots: &mut BTreeMap<PathBuf, Root>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -457,6 +569,11 @@ fn add_root(
     }
 }
 
+/// One root traversal.
+///
+/// `seen` stores canonical directory paths, preventing symlink cycles from
+/// recursing forever; `data` excludes the library's own packages from being
+/// rediscovered as skill sources.
 struct Walk<'a> {
     root: &'a Root,
     depth: usize,
@@ -465,6 +582,8 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
+    /// Recursively walks `path`, skipping directories already visited in this
+    /// traversal.
     fn directory(&mut self, path: &Path, depth: usize, seen: &mut BTreeSet<PathBuf>) {
         let actual_path = match path.canonicalize() {
             Ok(actual_path) => actual_path,
@@ -491,6 +610,16 @@ impl Walk<'_> {
         }
     }
 
+    /// Classifies one directory entry as a skill installation, a folder to
+    /// descend into, or an ignored entry.
+    ///
+    /// Hidden invariants:
+    /// - dot entries and `node_modules` are never skills;
+    /// - a directory without `SKILL.md` may be descended into, but a directory
+    ///   that has one is itself the package;
+    /// - broken symlinks are reported but still listed, so they can be
+    ///   diagnosed and deleted;
+    /// - the document must canonicalize inside the package.
     fn entry(&mut self, path: &Path, depth: usize, seen: &mut BTreeSet<PathBuf>) {
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             self.diagnostic(
@@ -619,6 +748,9 @@ impl Walk<'_> {
         });
     }
 
+    /// Derives display metadata, falling back to the folder name with a
+    /// warning when the front matter is missing, invalid, or disagrees with
+    /// the folder name.
     fn metadata(&self, text: Result<String>, fallback: &str) -> (String, String, Option<Text>) {
         match text.and_then(|text| parse_metadata(&text)) {
             Ok(metadata) if valid_name(&metadata.name) => {
@@ -643,6 +775,7 @@ impl Walk<'_> {
         }
     }
 
+    /// Records a scan problem at `path`.
     fn diagnostic(&mut self, path: &Path, message: Text) {
         self.result.diagnostics.push(Diagnostic {
             path: path.to_owned(),
@@ -651,6 +784,11 @@ impl Walk<'_> {
     }
 }
 
+/// Resolves `path` to an absolute canonical location, allowing a missing
+/// suffix so a root that will be created later can still be registered.
+///
+/// Relative paths and `..` components are rejected: stored roots must not move
+/// when their parent changes or a link is retargeted.
 pub(crate) fn canonical_location(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute()
         || path

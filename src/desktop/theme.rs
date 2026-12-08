@@ -1,30 +1,54 @@
+//! Color palettes and the global GPUI theme.
+//!
+//! SkillDock uses its own palette for application surfaces and mirrors it
+//! into the component library theme so widgets match in both appearances.
+
 use std::sync::Arc;
 
 use gpui::{App, Hsla, Window, WindowAppearance, px, rgb};
 use gpui_component::{Theme, ThemeMode};
 use skilldock::library::Appearance;
 
+/// UI font. Bundled fonts are not shipped, so this must exist on the system.
 pub(super) const FONT: &str = "Noto Sans CJK SC";
+/// Monospace font used for paths and the editor.
 pub(super) const MONO: &str = "DejaVu Sans Mono";
 
+/// Application colors as packed RGB values.
 pub(super) struct Palette {
+    /// Window background.
     pub canvas: u32,
+    /// Sidebar background.
     pub sidebar: u32,
+    /// Header, footer, and card background.
     pub surface: u32,
+    /// Primary text.
     pub ink: u32,
+    /// Secondary text.
     pub muted: u32,
+    /// Borders and separators.
     pub line: u32,
+    /// Input outlines.
     pub input_border: u32,
+    /// Accent text and links.
     pub accent: u32,
+    /// Primary button background.
     pub primary: u32,
+    /// Primary button hover background.
     pub primary_hover: u32,
+    /// Text on primary buttons.
     pub on_primary: u32,
+    /// Selected row background.
     pub selection: u32,
+    /// Hovered row background.
     pub hover: u32,
+    /// Warning text.
     pub warning: u32,
+    /// Warning background.
     pub warning_surface: u32,
 }
 
+/// Light appearance colors.
 const LIGHT: Palette = Palette {
     canvas: 0xf7f8fc,
     sidebar: 0xecf0f8,
@@ -43,6 +67,7 @@ const LIGHT: Palette = Palette {
     warning_surface: 0xffefdc,
 };
 
+/// Dark appearance colors.
 const DARK: Palette = Palette {
     canvas: 0x151929,
     sidebar: 0x101421,
@@ -62,10 +87,12 @@ const DARK: Palette = Palette {
 };
 
 impl Palette {
+    /// Returns the palette for the component library's current mode.
     pub fn current(cx: &App) -> &'static Self {
         Self::for_mode(Theme::global(cx).mode)
     }
 
+    /// Returns the static palette for `mode`.
     const fn for_mode(mode: ThemeMode) -> &'static Self {
         match mode {
             ThemeMode::Light => &LIGHT,
@@ -74,10 +101,12 @@ impl Palette {
     }
 }
 
+/// Converts a packed RGB value into GPUI's color type.
 pub(super) fn color(value: u32) -> Hsla {
     rgb(value).into()
 }
 
+/// Resolves the appearance preference against the window's system appearance.
 fn mode_for(preference: Appearance, system: WindowAppearance) -> ThemeMode {
     match preference {
         Appearance::System => system.into(),
@@ -86,6 +115,11 @@ fn mode_for(preference: Appearance, system: WindowAppearance) -> ThemeMode {
     }
 }
 
+/// Applies `preference` to the component library and all application colors.
+///
+/// Hidden invariant: every surface used by the custom layout is set here; a
+/// widget reading an unset theme field would fall back to the library default
+/// and no longer match the palette in one of the two modes.
 pub(super) fn apply(preference: Appearance, window: &mut Window, cx: &mut App) {
     let mode = mode_for(preference, window.appearance());
     Theme::change(mode, None, cx);

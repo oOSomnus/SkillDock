@@ -1,3 +1,6 @@
+//! Detail pane: rendered document, editor, deployment controls, and per-skill
+//! source and version management.
+
 use skilldock::{
     i18n::Language,
     library::{DeleteTarget, Entry, SkillGroup},
@@ -14,6 +17,9 @@ use gpui_component::{Selectable, input::Input};
 use crate::desktop::{Panel, Selection, Tab, theme::*};
 
 impl Desktop {
+    /// Renders the selected skill: title, tabs, and the active tab body.
+    ///
+    /// With no selection, shows the empty-state message and add-folder action.
     pub(super) fn detail(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -269,6 +275,12 @@ impl Desktop {
             .child(body)
     }
 
+    /// Lists library versions and tool-folder entries with migrate, read,
+    /// enable, and delete actions.
+    ///
+    /// A version's enable action only appears in tool-filter mode, where the
+    /// target tool is unambiguous. Deletion requires a fresh plan; the button
+    /// opens the confirmation panel instead of deleting immediately.
     fn sources(&self, group: &SkillGroup, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -468,6 +480,12 @@ impl Desktop {
             })
     }
 
+    /// Shows one row per detected tool with its deployment state and a toggle.
+    ///
+    /// The state is derived from the scanned entries, not only the database:
+    /// an external copy, a different version, or an unreadable link takes
+    /// precedence over "disabled". A toggle that would affect a shared folder
+    /// still goes through the normal link preview.
     fn deploy_view(&self, group: &SkillGroup, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -604,6 +622,7 @@ impl Desktop {
     }
 }
 
+/// Short state label for a scanned installation.
 fn entry_state(language: Language, entry: &Entry) -> &'static str {
     if entry.source.target.is_none() {
         language.text("Broken link", "断开")

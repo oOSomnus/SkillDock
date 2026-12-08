@@ -1,3 +1,6 @@
+//! Full-page operation panels: migration, deletion, tools and folders,
+//! add-folder, link preview, history, and notices.
+
 use std::collections::BTreeSet;
 
 use gpui::prelude::FluentBuilder;
@@ -15,6 +18,11 @@ use super::{
 use crate::desktop::{BulkLinkPreview, Migration, MigrationStatus, Panel, theme::*};
 
 impl Desktop {
+    /// Migration preview: version strategy, selectable sources, groups that
+    /// need separate review, and the progress footer.
+    ///
+    /// `plan.batch` makes the skip button return to the parent batch instead
+    /// of leaving the migration flow.
     pub(super) fn migration(&self, plan: &Migration, cx: &Context<Self>) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -154,6 +162,10 @@ impl Desktop {
         )
     }
 
+    /// Linear progress with phase label and counts.
+    ///
+    /// Preparation maps to the first half of the bar and applying to the
+    /// second half, so the bar never moves backward between phases.
     fn migration_progress(&self, status: MigrationStatus, palette: &Palette) -> Div {
         let language = self.language;
         let (phase, count, percentage) = match status {
@@ -195,6 +207,11 @@ impl Desktop {
             .child(Progress::new().bg(color(palette.accent)).value(percentage))
     }
 
+    /// Confirmation page for a deletion plan.
+    ///
+    /// The explanation distinguishes deleting a library variant (which also
+    /// removes its managed links) from deleting a link (which keeps its
+    /// target) or an unmanaged installation.
     pub(super) fn delete_preview(&self, plan: &DeletePlan, cx: &Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let language = self.language;
@@ -270,6 +287,11 @@ impl Desktop {
         )
     }
 
+    /// Tools and folders page: migration shortcuts, known skill roots with
+    /// availability, and the library location.
+    ///
+    /// Roots are shown when they are usable, blocked, or read by a present
+    /// tool; an absent tool's empty directory is omitted.
     pub(super) fn targets(&self, cx: &Context<Self>) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -354,6 +376,7 @@ impl Desktop {
         )
     }
 
+    /// Add-folder form: tool name, path input, and folder picker.
     pub(super) fn add_root_view(&self, cx: &Context<Self>) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -421,6 +444,10 @@ impl Desktop {
         )
     }
 
+    /// Confirmation page for link changes, grouped by skill in bulk mode.
+    ///
+    /// Every change lists all affected readers; a row that changes a shared
+    /// directory is tagged so the user knows more than one tool is affected.
     pub(super) fn link_preview(
         &self,
         plan: &LinkPlan,
@@ -514,6 +541,7 @@ impl Desktop {
         )
     }
 
+    /// Restorable migration history with one restore action per record.
     pub(super) fn history_view(&self, cx: &Context<Self>) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -564,6 +592,8 @@ impl Desktop {
         )
     }
 
+    /// Scan diagnostics followed by the last operation's notes and pending
+    /// cleanup messages.
     pub(super) fn issues_view(&self, cx: &Context<Self>) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -595,6 +625,8 @@ impl Desktop {
         )
     }
 
+    /// Back button; `targets` selects the tools page instead of the detail
+    /// view.
     pub(super) fn back(&self, cx: &Context<Self>, targets: bool) -> Button {
         let language = self.language;
         control("back", language.text("Back", "返回"))

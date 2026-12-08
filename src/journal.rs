@@ -1,3 +1,17 @@
+//! Crash-safe filesystem changes.
+//!
+//! Every mutation is staged in a temporary directory next to the destination,
+//! recorded in the `journal` table, swapped into place with rename, and only
+//! then committed in the database. Recovery replays or rolls back rows left
+//! behind by a crash.
+//!
+//! Hidden invariants:
+//! - a journal row is written before the live path is touched;
+//! - both sides are identified by `dev:ino`, so a concurrent writer that
+//!   replaces an entry is detected even when the contents look identical;
+//! - staging lives on the destination's filesystem, so every exchange is an
+//!   atomic rename that cannot cross devices.
+
 use crate::i18n::{LocalizedContext, LocalizedText as Text};
 
 use std::{
@@ -23,6 +37,7 @@ use rustix::io::Errno;
 
 use crate::package::sync_directory;
 
+/// Journal and cleanup tables, created before any change is attempted.
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS journal (
         id INTEGER PRIMARY KEY, path BLOB UNIQUE NOT NULL, staging BLOB NOT NULL,
@@ -34,6 +49,8 @@ pub(crate) const SCHEMA: &str = "
     );
 ";
 
+/// Creates the journal schema and adds columns introduced after the first
+/// release, so an existing database upgrades in place.
 pub(crate) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(SCHEMA)?;
     for (table, column, kind) in [
@@ -56,14 +73,21 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Stores a path as raw OS bytes so non-UTF-8 names round-trip unchanged.
 pub(crate) fn bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
 
+/// Rebuilds a path from raw OS bytes.
 pub(crate) fn path(bytes: Vec<u8>) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(bytes))
 }
 
+/// Returns a stable `dev:ino` identity for `path`, or `None` when it is
+/// missing.
+///
+/// Device and inode detect replacement; modification times and contents do
+/// not, because a concurrent writer can reproduce either.
 pub(crate) fn identity(path: &Path) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(info) => Ok(Some(format!("{}:{}", info.dev(), info.ino()))),
@@ -72,22 +96,33 @@ pub(crate) fn identity(path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Opens a real directory without following a symlink.
 const DIRECTORY: OFlags = OFlags::PATH
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+/// A directory created by one change, with the identity needed to remove it
+/// again without touching a directory a concurrent writer replaced.
 struct CreatedDirectory {
+    /// Open handle to the parent, anchoring the unlink.
     parent: Arc<OwnedFd>,
+    /// Entry name inside `parent`.
     name: OsString,
+    /// Device recorded when the directory was created.
     device: u64,
+    /// Inode recorded when the directory was created.
     inode: u64,
 }
 
+/// Directories created by one change, removed in reverse order on drop unless
+/// the change committed.
 #[derive(Default)]
 struct CreatedDirectories(Vec<CreatedDirectory>);
 
 impl Drop for CreatedDirectories {
+    /// Rolls back directories this change created, innermost first. An entry
+    /// whose identity changed is left alone: it no longer belongs to us.
     fn drop(&mut self) {
         for directory in self.0.iter().rev() {
             if statat(
@@ -103,6 +138,12 @@ impl Drop for CreatedDirectories {
     }
 }
 
+/// Opens `parent` one component at a time without following symlinks,
+/// creating missing components when `create` is true.
+///
+/// The returned handle anchors every later path operation, so a directory
+/// renamed after validation cannot redirect a write. Newly created
+/// directories are recorded for rollback and fsynced through their parent.
 fn destination_parent(
     parent: &Path,
     create: bool,
@@ -149,23 +190,39 @@ fn destination_parent(
     Ok(dir)
 }
 
+/// Returns a path that resolves through an open directory handle.
+///
+/// Hidden invariant: the caller must keep `dir` alive for as long as the
+/// returned path is used; the path stops resolving once the descriptor closes.
 fn directory_handle(dir: &OwnedFd) -> PathBuf {
     // Keep path-based filesystem operations under the directory opened without symlinks.
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
 }
 
+/// One journal row: the destination, its staging directory, and the entry
+/// identities expected on both sides of the exchange.
 struct Change {
+    /// Journal row id.
     id: i64,
+    /// Live destination path.
     path: PathBuf,
+    /// Absolute staging directory path.
     staging: PathBuf,
+    /// Identity of `staging`, so a replaced directory is not deleted.
     staging_identity: Option<String>,
+    /// `dev:ino` of the entry before the exchange.
     old: Option<String>,
+    /// `dev:ino` of the replacement entry.
     new: Option<String>,
+    /// Whether the database transaction committed.
     committed: bool,
+    /// Name of the entry inside the staging directory.
     entry_name: PathBuf,
 }
 
 impl Change {
+    /// Checks both sides of the exchange against the recorded identities.
+    /// `before` selects the pre-change or post-change direction.
     fn verify(&self, live_path: &Path, staged_path: &Path, before: bool) -> Result<bool> {
         let (live, staged) = if before {
             (&self.old, &self.new)
@@ -175,6 +232,8 @@ impl Change {
         Ok(identity(live_path)? == *live && identity(staged_path)? == *staged)
     }
 
+    /// Atomically swaps or moves the entry between live and staging paths,
+    /// then fsyncs both parents so the rename is durable.
     fn exchange(&self, live: &Path, entry: &Path, forward: bool) -> Result<()> {
         let (old, new) = if forward {
             (&self.old, &self.new)
@@ -195,12 +254,18 @@ impl Change {
         Ok(())
     }
 
+    /// Rolls back an uncommitted change and removes the staging directory.
     fn clean(&self, db: &Connection, live: &Path, staging: &Path) -> Result<()> {
         self.clean_with_exchange(db, live, staging, |live, staged| {
             self.exchange(live, staged, false)
         })
     }
 
+    /// Completes or rolls back one change, preserving unexpected entries.
+    ///
+    /// Hidden invariant: when the staged entry is not the value this change
+    /// created, another writer won a race. The entry is moved back only if
+    /// that restores a known state, otherwise it is kept and reported.
     fn clean_with_exchange(
         &self,
         db: &Connection,
@@ -243,6 +308,7 @@ impl Change {
         clean_staging(db, &self.staging, staging, self.staging_identity.as_deref())
     }
 
+    /// Moves the row from `journal` to `staging_cleanup` in one transaction.
     fn queue_cleanup(&self, db: &Connection) -> Result<()> {
         // Once the exchange is settled, a failed deletion must not lock the live path.
         let tx = db.unchecked_transaction()?;
@@ -258,6 +324,8 @@ impl Change {
         Ok(tx.commit()?)
     }
 
+    /// Builds the user-facing conflict message describing where the original
+    /// or the unexpected entry was preserved.
     fn conflict(&self, staged: &Path) -> Result<Text> {
         let location = self.staging.display();
         Ok(if self.old.is_none() {
@@ -281,6 +349,10 @@ impl Change {
     }
 }
 
+/// Confirms that `staging` is still the directory created for `key`.
+///
+/// A replaced staging directory is preserved and reported as an error, never
+/// deleted: it may contain another writer's data.
 fn verify_staging(key: &Path, staging: &Path, expected: Option<&str>) -> Result<bool> {
     match fs::symlink_metadata(staging) {
         Ok(info)
@@ -300,6 +372,8 @@ fn verify_staging(key: &Path, staging: &Path, expected: Option<&str>) -> Result<
     }
 }
 
+/// Removes the staging directory only after its identity is verified, then
+/// fsyncs the parent when it still exists.
 fn remove_staging(key: &Path, staging: &Path, expected: Option<&str>) -> Result<()> {
     if verify_staging(key, staging, expected)? {
         fs::remove_dir_all(staging)?;
@@ -310,6 +384,7 @@ fn remove_staging(key: &Path, staging: &Path, expected: Option<&str>) -> Result<
     Ok(())
 }
 
+/// Removes a staged directory and drops its cleanup row.
 fn clean_staging(
     db: &Connection,
     key: &Path,
@@ -324,6 +399,10 @@ fn clean_staging(
     Ok(())
 }
 
+/// Re-opens the staging parent without creating it and retries cleanup.
+///
+/// A parent that no longer exists means the whole subtree is gone, so the
+/// cleanup row can be dropped.
 fn recover_staging(db: &Connection, staging: &Path, expected: Option<&str>) -> Result<()> {
     let parent = staging.parent().expect("staging has a parent");
     let handle = match destination_parent(parent, false, &mut CreatedDirectories::default()) {
@@ -345,6 +424,11 @@ fn recover_staging(db: &Connection, staging: &Path, expected: Option<&str>) -> R
     clean_staging(db, staging, &anchored, expected)
 }
 
+/// Replays leftover journal rows after a crash.
+///
+/// Cleanup rows are retried first: they represent committed changes whose
+/// staging directory could not be removed. Returns one diagnostic per path
+/// that still needs attention, which the caller surfaces in the UI.
 pub(crate) fn recover(db: &Connection) -> Result<Vec<(PathBuf, Text)>> {
     let mut query = db.prepare(
         "SELECT id, path, staging, old_entry, new_entry, committed, entry_name, staging_identity FROM journal ORDER BY id",
@@ -413,15 +497,35 @@ pub(crate) fn recover(db: &Connection) -> Result<Vec<(PathBuf, Text)>> {
     Ok(failures)
 }
 
+/// Result of a change: fully cleaned up, or committed with staging cleanup
+/// still pending.
 #[derive(Debug)]
 pub(crate) enum ChangeOutcome {
+    /// The change and its cleanup are complete.
     Complete,
+    /// The change is durable, but the staging directory still needs removal.
     CleanupPending {
+        /// Staging directory left on disk.
         staging: PathBuf,
+        /// Why cleanup failed.
         error: anyhow::Error,
     },
 }
 
+/// Applies one filesystem change with crash recovery.
+///
+/// The protocol is:
+/// 1. open the destination parent without following links;
+/// 2. create and fsync a staging directory on the same filesystem;
+/// 3. let `prepare` build the replacement entry, then record both identities;
+/// 4. verify the destination still matches the identity captured in `old`;
+/// 5. exchange live and staged entries, then verify the result;
+/// 6. commit the database transaction (`record`) and mark the row committed;
+/// 7. remove the staged original.
+///
+/// A failure before the exchange restores the live path; a crash after the
+/// exchange is repaired by [`recover`]. `create_parent` allows missing parent
+/// directories, which are removed again if the change does not commit.
 pub(crate) fn change(
     db: &mut Connection,
     destination: &Path,
@@ -449,6 +553,8 @@ pub(crate) fn change(
     let stat = fstat(&stage_handle)?;
     let staging_identity = format!("{}:{}", stat.st_dev, stat.st_ino);
     let staging = parent.join(stage_name);
+    // Take ownership before the journal row exists: dropping the TempDir would
+    // delete the staging directory that crash recovery needs.
     let active_stage = stage.keep();
     let stage_dir = directory_handle(&stage_handle);
     let entry = stage_dir.join(name);
@@ -542,6 +648,8 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    /// A cleanup row whose staging directory was replaced must not delete the
+    /// replacement, and a later change must still work.
     #[test]
     fn pending_cleanup_can_resume_without_blocking_the_destination() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -600,6 +708,8 @@ mod tests {
         Ok(())
     }
 
+    /// Recovery only releases the staging cleanup row when the original link
+    /// is verifiably live again.
     #[test]
     fn interrupted_disable_unlocks_only_when_the_original_link_is_live() -> Result<()> {
         for original_is_live in [true, false] {
@@ -653,6 +763,8 @@ mod tests {
         Ok(())
     }
 
+    /// A rollback that finds an unexpected entry preserves it rather than
+    /// losing another writer's data.
     #[test]
     fn rollback_conflict_keeps_the_unexpected_displaced_entry() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -702,6 +814,8 @@ mod tests {
         Ok(())
     }
 
+    /// Failed changes remove created parents, and creation never follows a
+    /// symlinked component.
     #[test]
     fn missing_components_are_removed_on_failure_and_never_created_through_a_link() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -733,6 +847,8 @@ mod tests {
         Ok(())
     }
 
+    /// An interrupted exchange is rolled back without losing the original;
+    /// a legacy row without staging identity keeps its contents.
     #[test]
     fn resumes_an_interrupted_exchange_without_losing_the_original() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -789,6 +905,8 @@ mod tests {
         Ok(())
     }
 
+    /// A failure after the exchange but before the database commit restores
+    /// the original and leaves no journal row.
     #[test]
     fn rolls_back_when_recording_a_change_fails() -> Result<()> {
         let root = tempfile::tempdir()?;

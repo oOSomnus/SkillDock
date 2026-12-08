@@ -1,3 +1,11 @@
+//! The SkillDock library: SQLite index, variants, deployments, and operations
+//! that keep them consistent with the filesystem.
+//!
+//! The database is the source of truth for which links SkillDock manages and
+//! where they point. Filesystem contents are re-hashed whenever a snapshot is
+//! built, so a library version can be unreadable, but is never silently
+//! trusted.
+
 use crate::i18n::{LocalizedContext, LocalizedText as Text};
 
 use std::{
@@ -26,6 +34,9 @@ pub use deletion::{DeleteLocation, DeletePlan, DeleteTarget};
 pub use links::{LinkChange, LinkPlan};
 pub use migration::MigrationProgress;
 
+/// Database shape. `deployments` records every managed link; `migrations`
+/// keeps the backup history; `deleted_variants` tombstones ids that must not
+/// reappear even if a file lingers on disk.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS roots (harness TEXT NOT NULL, path BLOB NOT NULL, PRIMARY KEY (harness, path));
@@ -42,18 +53,28 @@ const SCHEMA: &str = "
     );
 ";
 
+/// A copied skill package stored under `data/skills/<id>/<name>`.
 #[derive(Clone, Debug)]
 pub struct Variant {
+    /// UUID used as the package directory name and deployment reference.
     pub id: String,
+    /// Skill name; must match the document front matter.
     pub name: String,
+    /// The `SKILL.md` inside the package.
     pub document: PathBuf,
+    /// The original source path shown to the user.
     pub origin: PathBuf,
+    /// Description parsed from the document.
     pub description: String,
+    /// Revision of the whole library package; `None` when unreadable.
     pub digest: Option<blake3::Hash>,
+    /// Revision of the document text, used as the save optimistic lock.
     pub document_revision: Option<blake3::Hash>,
 }
 
 impl Variant {
+    /// Returns the path a deployment link points at for `shape`: the package
+    /// folder for directory skills, the document for single-file skills.
     fn link_target(&self, shape: Shape) -> &Path {
         match shape {
             Shape::Directory => self.document.parent().expect("library package location"),
@@ -62,22 +83,37 @@ impl Variant {
     }
 }
 
+/// One installation seen in a tool root, joined with library state.
 #[derive(Clone, Debug)]
 pub struct Entry {
+    /// Discovery result for this entry.
     pub source: Installation,
+    /// Package digest, or `None` when the package cannot be hashed.
     pub digest: Option<blake3::Hash>,
+    /// Variant id when this entry is a SkillDock-managed deployment.
     pub owned_by: Option<String>,
+    /// Problem that prevents some operations, such as an unreadable document.
     pub issue: Option<Text>,
+    /// Problem that additionally prevents permanent deletion.
     pub deletion_issue: Option<Text>,
+    /// Filesystem identity captured during the snapshot, used as a stale
+    /// plan guard.
     stamp: Option<String>,
+    /// Shape recorded when the deployment was created; may differ from the
+    /// scanned shape for a broken link.
     deployed_shape: Option<Shape>,
 }
 
 impl Entry {
+    /// Whether migration can take over this entry: not already managed, the
+    /// package hashes cleanly, and its name is valid.
     pub fn adoptable(&self) -> bool {
         self.owned_by.is_none() && self.digest.is_some() && package::valid_name(&self.source.name)
     }
 
+    /// Whether permanent deletion was validated for this entry. Broken links
+    /// and packages with unreadable content are still deletable because the
+    /// deletion revision does not require a clean package.
     pub fn deletable(&self) -> bool {
         self.owned_by.is_none()
             && self.stamp.is_some()
@@ -87,14 +123,24 @@ impl Entry {
     }
 }
 
+/// All variants and installations sharing a skill name.
 #[derive(Clone, Debug, Default)]
 pub struct SkillGroup {
+    /// Skill name.
     pub name: String,
+    /// Library copies.
     pub variants: Vec<Variant>,
+    /// Tool-folder entries.
     pub entries: Vec<Entry>,
 }
 
 impl SkillGroup {
+    /// Reports whether the group contains more than one distinct package
+    /// digest and at least one unmanaged copy or a tool that would read two
+    /// different digests.
+    ///
+    /// Same-content duplicates are not conflicts: they can be migrated into
+    /// one variant without changing what any tool reads.
     pub fn conflict(&self) -> bool {
         let digests = self
             .variants
@@ -123,6 +169,7 @@ impl SkillGroup {
         })
     }
 
+    /// Returns the first non-empty description among variants and entries.
     pub fn description(&self) -> &str {
         self.variants
             .iter()
@@ -137,24 +184,39 @@ impl SkillGroup {
     }
 }
 
+/// One completed migration whose original can be restored.
 #[derive(Clone, Debug)]
 pub struct MigrationRecord {
+    /// Backup directory name.
     pub id: String,
+    /// Original destination path.
     pub path: PathBuf,
+    /// Canonical root that contained the destination.
     pub root: PathBuf,
+    /// Variant the original was replaced with.
     pub variant: String,
+    /// Shape of the original entry.
     pub shape: Shape,
 }
 
+/// One consistent view of the library and the filesystem.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    /// Discovery result.
     pub scan: Scan,
+    /// Skills grouped by name.
     pub groups: Vec<SkillGroup>,
+    /// Restorable migrations, newest first.
     pub history: Vec<MigrationRecord>,
+    /// Whether the initial setup has not been completed.
     pub first_run: bool,
 }
 
 impl Snapshot {
+    /// Counts distinct source paths that can be migrated.
+    ///
+    /// Paths are de-duplicated because one directory can be visible through
+    /// several tool roots.
     pub fn pending_migration_count(&self) -> usize {
         self.groups
             .iter()
@@ -165,6 +227,13 @@ impl Snapshot {
             .len()
     }
 
+    /// Selects entries that are safe to migrate in bulk.
+    ///
+    /// Hidden invariants:
+    /// - conflicted groups are left for manual review;
+    /// - a symlinked entry is only selected when its target is already known,
+    ///   so bulk migration cannot change which package an alias resolves to;
+    /// - entries with warnings are skipped; each path is included once.
     pub fn suggested_migrations(&self) -> Vec<Entry> {
         let mut result = Vec::new();
         let mut included = BTreeSet::new();
@@ -204,6 +273,10 @@ impl Snapshot {
         result
     }
 
+    /// Returns tool names to offer as deployment targets.
+    ///
+    /// The shared Agent Skills directory stays usable without a detected
+    /// executable, so Codex is offered whenever that directory is available.
     pub fn present_targets(&self) -> Vec<String> {
         let mut names: Vec<_> = self
             .scan
@@ -226,37 +299,51 @@ impl Snapshot {
     }
 }
 
+/// How a migration resolves the versions of the selected skills.
 #[derive(Clone, Debug)]
 pub enum Choice {
+    /// Keep each source's own package as a separate variant.
     KeepVersions,
+    /// Copy this entry's package and use it for every selection.
     UseEntry(Box<Entry>),
+    /// Use an existing library variant for every selection.
     UseVariant(String),
 }
 
+/// A document read from disk together with its revision.
 #[derive(Clone, Debug)]
 pub struct Document {
+    /// Full text, including front matter.
     pub text: String,
+    /// Hash of `text`, used to detect external edits before saving.
     pub revision: blake3::Hash,
 }
 
 impl Document {
+    /// Returns the Markdown body without the YAML front matter.
     pub fn body(&self) -> &str {
         package::document_parts(&self.text).map_or(self.text.as_str(), |(_, body)| body)
     }
 }
 
+/// Outcome of a bulk operation.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
+    /// Number of paths changed successfully.
     pub changed: usize,
+    /// Failures the user must review.
     pub notes: Vec<Diagnostic>,
+    /// Committed changes whose staging cleanup is still pending.
     pub pending_cleanup: Vec<Diagnostic>,
 }
 
 impl Report {
+    /// Whether the operation produced anything the user should see.
     pub fn has_notices(&self) -> bool {
         !self.notes.is_empty() || !self.pending_cleanup.is_empty()
     }
 
+    /// Runs one job, counting success and collecting the error otherwise.
     fn attempt(&mut self, path: PathBuf, job: impl FnOnce() -> Result<()>) {
         match job() {
             Ok(()) => self.changed += 1,
@@ -268,29 +355,50 @@ impl Report {
     }
 }
 
+/// A managed link recorded in the database.
 #[derive(Clone, Debug)]
 struct Deployment {
+    /// Link path in a tool root.
     path: PathBuf,
+    /// Root the link belongs to, used to reject a root moved after planning.
     root: PathBuf,
+    /// Variant the link points at.
     variant: String,
+    /// Shape recorded when the link was created.
     shape: Shape,
 }
 
+/// Persisted appearance preference.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Appearance {
+    /// Follow the desktop appearance.
     #[default]
     System,
+    /// Always light.
     Light,
+    /// Always dark.
     Dark,
 }
 
+/// An open library.
+///
+/// The exclusive file lock prevents two app instances from mutating the same
+/// data directory; the SQLite connection owns all index state.
 pub struct Library {
+    /// Filesystem locations used for discovery and storage.
     environment: Environment,
+    /// Index database.
     db: Connection,
+    /// Kept open for the process lifetime to hold the lock.
     _lock: File,
 }
 
 impl Library {
+    /// Opens or creates the library, taking an exclusive lock before touching
+    /// the database.
+    ///
+    /// `synchronous = FULL` is required because the journal relies on a
+    /// committed row surviving a crash.
     pub fn open(mut environment: Environment) -> Result<Self> {
         fs::DirBuilder::new()
             .recursive(true)
@@ -304,6 +412,8 @@ impl Library {
                 )
             })?;
         environment.data = environment.data.canonicalize()?;
+        // The lock file is intentionally never removed: deleting it would let
+        // another instance lock a fresh inode while this one still runs.
         let lock = File::options()
             .read(true)
             .write(true)
@@ -330,10 +440,12 @@ impl Library {
         })
     }
 
+    /// Returns the configured data directory.
     pub fn data_dir(&self) -> &Path {
         &self.environment.data
     }
 
+    /// Reads the persisted appearance, defaulting to system.
     pub fn appearance(&self) -> Result<Appearance> {
         let value: Option<String> = self
             .db
@@ -350,6 +462,7 @@ impl Library {
         })
     }
 
+    /// Persists the appearance choice.
     pub fn set_appearance(&self, appearance: Appearance) -> Result<()> {
         let value = match appearance {
             Appearance::System => "system",
@@ -363,6 +476,7 @@ impl Library {
         Ok(())
     }
 
+    /// Reads the persisted language; `None` means "follow the system locale".
     pub fn language(&self) -> Result<Option<Language>> {
         let value: Option<String> = self
             .db
@@ -379,6 +493,7 @@ impl Library {
         })
     }
 
+    /// Persists the language choice.
     pub fn set_language(&self, language: Language) -> Result<()> {
         self.db.execute(
             "INSERT INTO settings (name, value) VALUES ('language', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
@@ -387,6 +502,11 @@ impl Library {
         Ok(())
     }
 
+    /// Registers a custom skills directory.
+    ///
+    /// Validation rejects names that cannot be displayed safely, paths that
+    /// overlap the library, files, and directories already covered by an
+    /// existing root. The path is stored canonicalized.
     pub fn add_root(&self, harness: &str, path: &Path) -> Result<()> {
         let harness = harness.trim();
         ensure!(
@@ -452,6 +572,7 @@ impl Library {
         Ok(())
     }
 
+    /// Marks the initial migration prompt as handled.
     pub fn finish_first_run(&self) -> Result<()> {
         self.db.execute(
             "INSERT OR IGNORE INTO settings (name, value) VALUES ('first_run_complete', '1')",
@@ -460,6 +581,7 @@ impl Library {
         Ok(())
     }
 
+    /// Loads custom roots from the database and scans the filesystem.
     fn scan(&self) -> Result<Scan> {
         let mut query = self
             .db
@@ -475,6 +597,17 @@ impl Library {
         Ok(discovery::scan(&self.environment, &roots))
     }
 
+    /// Builds a consistent snapshot of library state and the filesystem.
+    ///
+    /// Hidden invariants:
+    /// - recovery runs first, so a crash cannot leave a path both managed and
+    ///   reported as external;
+    /// - package digests are cached per target, so a shared directory is
+    ///   hashed once per snapshot;
+    /// - a deployment is only matched when both its root and its link target
+    ///   are unchanged, otherwise the entry is treated as external;
+    /// - the deletion check only runs for direct, unmanaged sources, since a
+    ///   successful digest already validates every readable file.
     pub fn snapshot(&self) -> Result<Snapshot> {
         let recovery = journal::recover(&self.db)?;
         let mut scan = self.scan()?;
@@ -494,6 +627,8 @@ impl Library {
             .iter()
             .map(|deployment| (deployment.path.as_path(), deployment))
             .collect();
+        // Cache digests by target so a directory shared by several tools is
+        // hashed once per snapshot.
         let mut digests = BTreeMap::new();
         let mut deletion_issues = BTreeMap::new();
         for source in &scan.installations {
@@ -585,6 +720,7 @@ impl Library {
         })
     }
 
+    /// Lists all visible variants, newest first and excluding tombstones.
     fn variants(&self) -> Result<Vec<Variant>> {
         let mut query = self.db.prepare(
             "SELECT id, name, origin FROM variants
@@ -604,6 +740,9 @@ impl Library {
             .collect())
     }
 
+    /// Builds a variant view, hashing the package and parsing the document.
+    /// Unreadable contents become `None` fields rather than errors, so the UI
+    /// can still show and delete a damaged variant.
     fn variant(&self, id: String, name: String, origin: PathBuf) -> Variant {
         let pack = self.environment.data.join("skills").join(&id).join(&name);
         let document = pack.join(SKILL_FILE);
@@ -628,6 +767,8 @@ impl Library {
         }
     }
 
+    /// Looks up a visible variant, treating a tombstoned or missing id as an
+    /// expected user-facing error.
     fn find_variant(&self, id: &str) -> Result<Variant> {
         let row = self
             .db
@@ -645,6 +786,7 @@ impl Library {
         Ok(self.variant(id.to_owned(), row.0, row.1))
     }
 
+    /// Lists all recorded deployments.
     fn deployments(&self) -> Result<Vec<Deployment>> {
         let mut query = self
             .db
@@ -661,6 +803,7 @@ impl Library {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Lists restorable migrations, newest first.
     fn history(&self) -> Result<Vec<MigrationRecord>> {
         let mut query = self.db.prepare("SELECT id, path, root, variant, file FROM migrations WHERE restored = 0 ORDER BY rowid DESC")?;
         Ok(query
@@ -676,6 +819,8 @@ impl Library {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Reads an installation's document, rejecting a document that
+    /// canonicalizes outside its package.
     pub fn read_entry(&self, entry: &Entry) -> Result<Document> {
         let document = entry.source.document().localized(Text::new(
             "Could not read the skill path",
@@ -693,6 +838,8 @@ impl Library {
         read(&actual)
     }
 
+    /// Reads a library variant's document, rejecting a document that
+    /// canonicalizes outside the package.
     pub fn read_variant(&self, id: &str) -> Result<Document> {
         let variant = self.find_variant(id)?;
         let actual = variant.document.canonicalize()?;
@@ -707,6 +854,15 @@ impl Library {
         read(&actual)
     }
 
+    /// Saves edited text to a library variant.
+    ///
+    /// Hidden invariants:
+    /// - the on-disk document must still have `revision`, otherwise the user
+    ///   would overwrite an external edit;
+    /// - the declared name must stay unchanged because deployed paths and
+    ///   links use it;
+    /// - writing goes through the journal, so a crash leaves either the old
+    ///   or the new document, never a partial file.
     pub fn save(&mut self, id: &str, revision: blake3::Hash, text: &str) -> Result<Document> {
         let variant = self.find_variant(id)?;
         let pack = variant.link_target(Shape::Directory);
@@ -753,6 +909,7 @@ impl Library {
     }
 }
 
+/// Inserts or updates the deployment row for a managed link.
 fn record_deployment(
     db: &Connection,
     path: &Path,
@@ -766,6 +923,7 @@ fn record_deployment(
     Ok(())
 }
 
+/// Reads a document and hashes its text as the revision.
 fn read(path: &Path) -> Result<Document> {
     let text = package::read_document(path)?;
     Ok(Document {
@@ -774,6 +932,7 @@ fn read(path: &Path) -> Result<Document> {
     })
 }
 
+/// Fails when the document on disk no longer matches `revision`.
 fn ensure_unchanged_document(path: &Path, revision: blake3::Hash) -> Result<()> {
     ensure!(
         read(path)?.revision == revision,
@@ -785,10 +944,15 @@ fn ensure_unchanged_document(path: &Path, revision: blake3::Hash) -> Result<()> 
     Ok(())
 }
 
+/// Maps the database's boolean `file` column back to a [`Shape`].
 fn shape(file: bool) -> Shape {
     if file { Shape::File } else { Shape::Directory }
 }
 
+/// Ensures `destination` still lives directly under an allowed root.
+///
+/// This is a lexical check; the journal later anchors the actual operation to
+/// an opened parent descriptor.
 fn guard_root(root: &Path, destination: &Path) -> Result<()> {
     let parent = destination.parent().localized(Text::new(
         "The destination has no parent directory",

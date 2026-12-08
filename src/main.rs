@@ -1,3 +1,5 @@
+//! SkillDock desktop entry point: window setup, assets, and platform quirks.
+
 mod desktop;
 
 use std::borrow::Cow;
@@ -8,14 +10,19 @@ use gpui::{
 };
 use gpui_component::{IconName, IconNamed, Root};
 
+/// GPUI asset source. SkillDock only needs the check icon; everything else is
+/// drawn with native elements, so unknown paths resolve to nothing.
 struct DesktopAssets;
 
 impl AssetSource for DesktopAssets {
+    /// Serves the bundled check icon at the path the component library asks
+    /// for.
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         let check: &[u8] = include_bytes!("desktop/check.svg");
         Ok((path == IconName::Check.path().as_ref()).then_some(Cow::Borrowed(check)))
     }
 
+    /// Lists the single bundled asset when `path` is its parent directory.
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
         let check = IconName::Check.path();
         if check.starts_with(path) {
@@ -26,6 +33,7 @@ impl AssetSource for DesktopAssets {
     }
 }
 
+/// Starts the application, opens the main window, and reports startup errors.
 fn main() {
     use_wslg_xwayland();
     let app = Application::new().with_assets(DesktopAssets);
@@ -77,6 +85,12 @@ fn main() {
     });
 }
 
+/// Re-executes under WSLg's XWayland when running inside WSL with both
+/// Wayland and X11 available.
+///
+/// GPUI 0.2.2 needs newer Wayland protocols than the WSLg compositor exposes.
+/// The child process gets an X11-only environment; this process's shared
+/// environment is left untouched, and the call does not return on success.
 fn use_wslg_xwayland() {
     use std::{env, fs, os::unix::process::CommandExt, process::Command};
 

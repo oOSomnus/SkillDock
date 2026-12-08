@@ -1,3 +1,6 @@
+//! Sidebar controls for selecting multiple skills and applying a link state
+//! in bulk.
+
 use std::collections::BTreeSet;
 
 use gpui::prelude::FluentBuilder;
@@ -11,6 +14,8 @@ use super::{
 use crate::desktop::theme::*;
 
 impl Desktop {
+    /// Toggles bulk-selection mode; disabled outside the detail panel or when
+    /// there is nothing to select.
     pub(super) fn bulk_mode_button(&self, empty: bool, cx: &Context<Self>) -> Button {
         let language = self.language;
         let selecting = self.bulk_selection.is_some();
@@ -29,6 +34,11 @@ impl Desktop {
             }))
     }
 
+    /// Bulk selection summary, select-visible/clear actions, and enable or
+    /// disable buttons.
+    ///
+    /// The count includes skills hidden by the current search; the summary
+    /// says so, because applying a bulk action affects hidden selections too.
     pub(super) fn bulk_controls(
         &self,
         groups: &[&SkillGroup],
@@ -131,6 +141,7 @@ impl Desktop {
             })
     }
 
+    /// Wraps a skill button with a checkbox while bulk mode is active.
     pub(super) fn skill_list_row(
         &self,
         group: &SkillGroup,
