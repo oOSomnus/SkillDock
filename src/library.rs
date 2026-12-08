@@ -49,6 +49,7 @@ pub struct Variant {
     pub origin: PathBuf,
     pub description: String,
     pub digest: Option<blake3::Hash>,
+    pub document_revision: Option<blake3::Hash>,
 }
 
 impl Variant {
@@ -66,6 +67,7 @@ pub struct Entry {
     pub digest: Option<blake3::Hash>,
     pub owned_by: Option<String>,
     pub issue: Option<Text>,
+    pub deletion_issue: Option<Text>,
     stamp: Option<String>,
     deployed_shape: Option<Shape>,
 }
@@ -78,6 +80,7 @@ impl Entry {
     pub fn deletable(&self) -> bool {
         self.owned_by.is_none()
             && self.stamp.is_some()
+            && self.deletion_issue.is_none()
             && (self.source.link.is_some()
                 || self.source.target.as_ref() == Some(&self.source.path))
     }
@@ -245,9 +248,14 @@ impl Document {
 pub struct Report {
     pub changed: usize,
     pub notes: Vec<Diagnostic>,
+    pub pending_cleanup: Vec<Diagnostic>,
 }
 
 impl Report {
+    pub fn has_notices(&self) -> bool {
+        !self.notes.is_empty() || !self.pending_cleanup.is_empty()
+    }
+
     fn attempt(&mut self, path: PathBuf, job: impl FnOnce() -> Result<()>) {
         match job() {
             Ok(()) => self.changed += 1,
@@ -486,6 +494,7 @@ impl Library {
             .map(|deployment| (deployment.path.as_path(), deployment))
             .collect();
         let mut digests = BTreeMap::new();
+        let mut deletion_issues = BTreeMap::new();
         for source in &scan.installations {
             let stamp = identity(&source.path).unwrap_or_default();
             let deployment = deployed.get(source.path.as_path()).filter(|deployment| {
@@ -512,6 +521,25 @@ impl Library {
                     }
                 }
             });
+            let deletion_issue = if owned_by.is_none()
+                && stamp.is_some()
+                && source.link.is_none()
+                && source.target.as_ref() == Some(&source.path)
+                && digest.is_none()
+            {
+                // A successful package digest already validates the files in a direct source.
+                // Deletion can also accept packages with broken or outward links.
+                deletion_issues
+                    .entry(&source.path)
+                    .or_insert_with(|| {
+                        package::deletion_revision(&source.path, source.shape)
+                            .err()
+                            .map(|error| Text::from_error(&error))
+                    })
+                    .clone()
+            } else {
+                None
+            };
             let name = owned_by
                 .as_deref()
                 .and_then(|id| named.get(id))
@@ -528,6 +556,7 @@ impl Library {
                     digest,
                     owned_by,
                     issue,
+                    deletion_issue,
                     stamp,
                     deployed_shape: deployment.map(|deployment| deployment.shape),
                 });
@@ -577,11 +606,14 @@ impl Library {
     fn variant(&self, id: String, name: String, origin: PathBuf) -> Variant {
         let pack = self.environment.data.join("skills").join(&id).join(&name);
         let document = pack.join(SKILL_FILE);
-        let description = document
+        let contents = document
             .canonicalize()
             .ok()
             .filter(|actual| actual.starts_with(&pack))
-            .and_then(|actual| package::read_metadata(&actual).ok())
+            .and_then(|actual| read(&actual).ok());
+        let document_revision = contents.as_ref().map(|document| document.revision);
+        let description = contents
+            .and_then(|document| package::parse_metadata(&document.text).ok())
             .map(|metadata| metadata.description)
             .unwrap_or_default();
         Variant {
@@ -591,6 +623,7 @@ impl Library {
             document,
             description,
             digest: package::revision(&pack, Shape::Directory).ok(),
+            document_revision,
         }
     }
 

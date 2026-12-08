@@ -113,10 +113,6 @@ pub(crate) fn parse_metadata(text: &str) -> Result<Metadata> {
     })
 }
 
-pub(crate) fn read_metadata(path: &Path) -> Result<Metadata> {
-    parse_metadata(&read_document(path)?)
-}
-
 pub(crate) fn revision(source: &Path, shape: Shape) -> Result<blake3::Hash> {
     package_revision(source, shape, true)
 }

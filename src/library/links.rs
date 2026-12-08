@@ -57,8 +57,8 @@ impl Library {
     pub fn apply_links(&mut self, plan: LinkPlan) -> Result<Report> {
         let scan = self.scan()?;
         let mut report = Report {
-            changed: 0,
             notes: plan.notes,
+            ..Report::default()
         };
         for change in plan.changes {
             report.attempt(change.path.clone(), || self.apply_link(&change, &scan));
@@ -159,6 +159,7 @@ impl Library {
                 Ok(())
             },
         )
+        .map(|_| ())
     }
     pub(super) fn check_managed(&self, path: &Path, variant: &str, shape: Shape) -> Result<()> {
         let row = self

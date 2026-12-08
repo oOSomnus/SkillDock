@@ -445,7 +445,9 @@ impl Desktop {
             .map_or((default, false), |(text, problem)| {
                 (text.get(language).to_owned(), problem)
             });
-        let issues = self.snapshot.scan.diagnostics.len() + self.report.notes.len();
+        let issues = self.snapshot.scan.diagnostics.len()
+            + self.report.notes.len()
+            + self.report.pending_cleanup.len();
         div()
             .h(px(35.))
             .flex_shrink_0()

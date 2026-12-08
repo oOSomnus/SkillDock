@@ -46,7 +46,7 @@ struct Migration {
     choice: Choice,
     first_run: bool,
     group: Option<String>,
-    back_to_batch: bool,
+    batch: Option<Box<Migration>>,
 }
 
 impl Migration {
@@ -283,9 +283,9 @@ impl Desktop {
                 }
                 this.receive_snapshot(snapshot);
                 if show_first_run {
-                    this.show_migration(true, None, false);
+                    this.show_migration(true, None, None);
                 } else if let Panel::Migration(plan) = &this.panel {
-                    this.show_migration(plan.first_run, plan.group.clone(), plan.back_to_batch);
+                    this.show_migration(plan.first_run, plan.group.clone(), plan.batch.clone());
                 } else if matches!(this.panel, Panel::Detail) {
                     this.load_selected(window, cx);
                 }
@@ -309,8 +309,15 @@ impl Desktop {
                     )
                 {
                     let selection = (self.group.clone(), self.selection.clone());
+                    let revision = self
+                        .document
+                        .as_ref()
+                        .map(|document| document.revision)
+                        .or_else(|| self.selected_document_revision());
                     self.update_snapshot(snapshot);
-                    if selection != (self.group.clone(), self.selection.clone()) {
+                    if selection != (self.group.clone(), self.selection.clone())
+                        || revision != self.selected_document_revision()
+                    {
                         self.document = None;
                         self.rendered = None;
                         if matches!(self.panel, Panel::Detail) {
@@ -413,6 +420,27 @@ impl Desktop {
             .groups
             .iter()
             .find(|group| Some(&group.name) == self.group.as_ref())
+    }
+
+    fn selected_document_revision(&self) -> Option<blake3::Hash> {
+        let group = self.group()?;
+        match self.selection.as_ref()? {
+            Selection::Library(id) => {
+                group
+                    .variants
+                    .iter()
+                    .find(|variant| &variant.id == id)?
+                    .document_revision
+            }
+            Selection::Source(path) => {
+                group
+                    .entries
+                    .iter()
+                    .find(|entry| &entry.source.path == path)?
+                    .source
+                    .document_revision
+            }
+        }
     }
 
     fn normalize_selection(&mut self) {
@@ -610,7 +638,12 @@ impl Desktop {
         cx.notify();
     }
 
-    fn show_migration(&mut self, first_run: bool, group: Option<String>, back_to_batch: bool) {
+    fn show_migration(
+        &mut self,
+        first_run: bool,
+        group: Option<String>,
+        batch: Option<Box<Migration>>,
+    ) {
         let (entries, checked) = if let Some(name) = &group {
             let entries: Vec<_> = self
                 .snapshot
@@ -647,7 +680,7 @@ impl Desktop {
             choice: Choice::KeepVersions,
             first_run,
             group,
-            back_to_batch,
+            batch,
         });
     }
 
@@ -661,7 +694,7 @@ impl Desktop {
             |library| library.snapshot(),
             |this, snapshot, _, _| {
                 this.receive_snapshot(snapshot);
-                this.show_migration(this.snapshot.first_run, None, false);
+                this.show_migration(this.snapshot.first_run, None, None);
             },
         );
     }
@@ -781,9 +814,15 @@ impl Desktop {
             cx,
             move |library| Ok((library.apply_delete(plan)?, library.snapshot()?)),
             |this, (report, snapshot), window, cx| {
-                let deleted = report.notes.is_empty();
+                let removed = report.notes.is_empty();
+                let pending_cleanup = !report.pending_cleanup.is_empty();
                 this.accept_report(report, snapshot, window, cx, |count| {
-                    if deleted {
+                    if removed && pending_cleanup {
+                        Text::new(
+                            "Skill removed. Permanent deletion is awaiting cleanup.",
+                            "技能已移除。暂存文件清理后将完成永久删除。",
+                        )
+                    } else if removed {
                         Text::new("Skill deleted.", "技能已删除。")
                     } else if count == 0 {
                         Text::new("Could not delete the skill.", "无法删除技能。")
@@ -822,15 +861,16 @@ impl Desktop {
             self.selection = Some(Selection::Library(id));
         }
         self.report = report;
-        self.panel = if self.report.notes.is_empty() {
-            Panel::Detail
-        } else {
+        let has_notices = self.report.has_notices();
+        self.panel = if has_notices {
             Panel::Issues
+        } else {
+            Panel::Detail
         };
         if matches!(self.panel, Panel::Detail) {
             self.load_selected(window, cx);
         }
-        self.notice = Some((notice(self.report.changed), !self.report.notes.is_empty()));
+        self.notice = Some((notice(self.report.changed), has_notices));
     }
 
     fn choose_folder(&mut self, window: &Window, cx: &mut Context<Self>) {

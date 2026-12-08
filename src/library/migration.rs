@@ -277,7 +277,7 @@ impl Library {
             },
         );
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 let _ = backup.keep();
                 Ok(())
             }
@@ -378,6 +378,7 @@ impl Library {
                 Ok(())
             },
         )
+        .map(|_| ())
     }
 }
 

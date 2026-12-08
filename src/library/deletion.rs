@@ -10,7 +10,7 @@ use anyhow::{Result, bail, ensure};
 use crate::{
     discovery::{self, Diagnostic, Scan, Shape},
     i18n::{LocalizedContext, LocalizedText as Text},
-    journal::{self, bytes, identity},
+    journal::{self, ChangeOutcome, bytes, identity},
     package,
 };
 
@@ -115,11 +115,19 @@ impl Library {
                 }
             }
             DeleteTarget::Source(path) => {
-                let source = scan
+                let mut matches = scan
                     .installations
                     .iter()
-                    .find(|source| source.path == *path)
+                    .filter(|source| source.path == *path);
+                let source = matches
+                    .next()
                     .localized(Text::new("The skill source is missing", "技能来源不存在"))?;
+                let mut readers = source.readers.clone();
+                for reader in matches.flat_map(|source| &source.readers) {
+                    if !readers.contains(reader) {
+                        readers.push(reader.clone());
+                    }
+                }
                 guard_root(&source.root, path)?;
                 verify_parent(path)?;
                 let stamp = identity(path)?.localized(changed())?;
@@ -147,7 +155,7 @@ impl Library {
                     name: source.name.clone(),
                     location: DeleteLocation {
                         path: path.clone(),
-                        readers: source.readers.clone(),
+                        readers,
                         stamp: Some(stamp),
                         link,
                     },
@@ -167,13 +175,13 @@ impl Library {
         ensure!(current == plan, changed());
         let mut report = Report::default();
         for link in &plan.links {
-            report.attempt(link.path.clone(), || self.remove_link(link));
+            report.record_deletion(&link.path, self.remove_link(link));
             if !report.notes.is_empty() {
                 break;
             }
         }
         if report.notes.is_empty() {
-            report.attempt(plan.location.path.clone(), || self.remove_package(&plan));
+            report.record_deletion(&plan.location.path, self.remove_package(&plan));
         }
         if !report.notes.is_empty() {
             report.notes.extend(
@@ -189,7 +197,7 @@ impl Library {
         Ok(report)
     }
 
-    fn remove_link(&mut self, link: &DeleteLocation) -> Result<()> {
+    fn remove_link(&mut self, link: &DeleteLocation) -> Result<ChangeOutcome> {
         journal::change(
             &mut self.db,
             &link.path,
@@ -207,7 +215,7 @@ impl Library {
         )
     }
 
-    fn remove_package(&mut self, plan: &DeletePlan) -> Result<()> {
+    fn remove_package(&mut self, plan: &DeletePlan) -> Result<ChangeOutcome> {
         let location = &plan.location;
         if plan.is_link() {
             return self.remove_link(location);
@@ -231,7 +239,8 @@ impl Library {
             ensure!(identity(&location.path)?.is_none(), changed());
             let tx = self.db.transaction()?;
             record(&tx)?;
-            return Ok(tx.commit()?);
+            tx.commit()?;
+            return Ok(ChangeOutcome::Complete);
         }
         journal::change(
             &mut self.db,
@@ -247,6 +256,28 @@ impl Library {
                 record(tx)
             },
         )
+    }
+}
+
+impl Report {
+    fn record_deletion(&mut self, path: &Path, result: Result<ChangeOutcome>) {
+        match result {
+            Ok(ChangeOutcome::Complete) => self.changed += 1,
+            Ok(ChangeOutcome::CleanupPending { staging, error }) => {
+                self.changed += 1;
+                self.pending_cleanup.push(Diagnostic {
+                    path: staging,
+                    message: Text::from_error(&error).prefixed(Text::new(
+                        "Permanent deletion is awaiting staging cleanup",
+                        "永久删除仍在等待清理暂存文件",
+                    )),
+                });
+            }
+            Err(error) => self.notes.push(Diagnostic {
+                path: path.to_owned(),
+                message: Text::from_error(&error),
+            }),
+        }
     }
 }
 

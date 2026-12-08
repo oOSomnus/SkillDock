@@ -300,7 +300,7 @@ impl Desktop {
                             )
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    this.show_migration(false, Some(name.clone()), false);
+                                    this.show_migration(false, Some(name.clone()), None);
                                     cx.notify();
                                 },
                             )),
@@ -363,7 +363,7 @@ impl Desktop {
                             } else {
                                 language.text("Shared folder", "共享目录").to_owned()
                             };
-                            item(palette, title, display_path(&entry.source.path))
+                            let row = item(palette, title, display_path(&entry.source.path))
                                 .child(
                                     div()
                                         .flex()
@@ -423,7 +423,20 @@ impl Desktop {
                                             }),
                                         ),
                                     )
-                                })
+                                });
+                            div().child(row).when_some(
+                                entry.deletion_issue.as_ref(),
+                                |row, reason| {
+                                    row.child(subtle(
+                                        palette,
+                                        format!(
+                                            "{}. {}",
+                                            language.text("Delete unavailable", "无法删除"),
+                                            reason.get(language),
+                                        ),
+                                    ))
+                                },
+                            )
                         })),
                 )
             })

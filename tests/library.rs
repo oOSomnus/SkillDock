@@ -185,6 +185,13 @@ fn deletes_only_the_selected_external_entry() -> Result<()> {
     symlink(&pack, &link)?;
     symlink(&file, pack.join("external-support.md"))?;
     let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let entry = group(&snapshot, "review")
+        .entries
+        .iter()
+        .find(|entry| entry.source.path == pack)
+        .unwrap();
+    assert!(!entry.adoptable() && entry.deletable());
     assert!(
         library
             .plan_delete(DeleteTarget::Source(pack.clone()))
@@ -202,11 +209,105 @@ fn deletes_only_the_selected_external_entry() -> Result<()> {
         let plan = library.plan_delete(DeleteTarget::Source(path.to_owned()))?;
         assert!(!plan.is_link());
         let report = library.apply_delete(plan)?;
-        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert!(!report.has_notices(), "{report:?}");
         assert_eq!(report.changed, 1);
         assert!(!path.exists());
     }
     assert!(pi.is_dir());
+    Ok(())
+}
+
+#[test]
+fn source_delete_preview_includes_all_readers_of_an_overlapping_path() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let path = fixture.pack(".agents/skills/team/skills", "review", "Review")?;
+    let mut environment = Environment::under(fixture.home.clone(), None);
+    environment.claude = fixture.home.join(".agents/skills/team");
+    let library = Library::open(environment)?;
+    let snapshot = library.snapshot()?;
+    let entries = &group(&snapshot, "review").entries;
+    assert_eq!(entries.len(), 2);
+    let mut expected: Vec<_> = entries
+        .iter()
+        .flat_map(|entry| entry.source.readers.iter().cloned())
+        .collect();
+    expected.sort();
+    expected.dedup();
+    assert!(expected.iter().any(|reader| reader == "Claude Code"));
+    assert!(expected.iter().any(|reader| reader == "Codex"));
+    let mut readers = library
+        .plan_delete(DeleteTarget::Source(path))?
+        .location
+        .readers;
+    readers.sort();
+    assert_eq!(readers, expected);
+    Ok(())
+}
+
+#[test]
+fn fifo_blocks_source_deletion_without_hiding_its_document_revision() -> Result<()> {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+
+    let fixture = Fixture::new()?;
+    let path = fixture.pack(".agents/skills", "review", "Original")?;
+    mkfifoat(CWD, path.join("pipe"), Mode::RUSR | Mode::WUSR)?;
+    let library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let entry = &group(&snapshot, "review").entries[0];
+    assert!(!entry.deletable());
+    let message = entry
+        .deletion_issue
+        .as_ref()
+        .unwrap()
+        .get(Language::English);
+    assert!(message.contains("Unsupported file type") && message.contains("pipe"));
+    assert!(
+        library
+            .plan_delete(DeleteTarget::Source(path.clone()))
+            .is_err()
+    );
+    let original = library.read_entry(entry)?.revision;
+    assert_eq!(entry.source.document_revision, Some(original));
+
+    fs::write(path.join("SKILL.md"), description("review", "Edited"))?;
+    let snapshot = library.snapshot()?;
+    let entry = &group(&snapshot, "review").entries[0];
+    assert_eq!(entry.digest, None);
+    let edited = library.read_entry(entry)?.revision;
+    assert_ne!(edited, original);
+    assert_eq!(entry.source.document_revision, Some(edited));
+    Ok(())
+}
+
+#[test]
+fn committed_deletion_reports_pending_staging_until_recovery() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.pack(".agents/skills", "review", "Review")?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let variant = library.import(&group(&snapshot, "review").entries[0])?;
+    let plan = library.plan_delete(DeleteTarget::Variant(variant.id.clone()))?;
+    let db = rusqlite::Connection::open(library.data_dir().join("library.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_cleanup BEFORE INSERT ON staging_cleanup
+         BEGIN SELECT RAISE(ABORT, 'test cleanup interruption'); END;",
+    )?;
+
+    let report = library.apply_delete(plan)?;
+    assert_eq!(report.changed, 1);
+    assert!(report.notes.is_empty());
+    assert_eq!(report.pending_cleanup.len(), 1);
+    let staging = &report.pending_cleanup[0].path;
+    assert!(staging.join("review/SKILL.md").is_file());
+    assert!(!variant.document.exists());
+    assert!(library.read_variant(&variant.id).is_err());
+    assert!(!library.snapshot()?.scan.diagnostics.is_empty());
+
+    db.execute_batch("DROP TRIGGER interrupt_cleanup")?;
+    let snapshot = library.snapshot()?;
+    assert!(snapshot.scan.diagnostics.is_empty());
+    assert!(group(&snapshot, "review").variants.is_empty());
+    assert!(!staging.exists());
     Ok(())
 }
 

@@ -45,7 +45,7 @@ impl Desktop {
         });
         let show_versions = versions.is_some_and(SkillGroup::conflict);
         let first_run = plan.first_run;
-        let back_to_batch = plan.back_to_batch;
+        let back_to_batch = plan.batch.is_some();
         let skip_label = if back_to_batch {
             language.text("Back", "返回")
         } else if first_run {
@@ -118,7 +118,10 @@ impl Desktop {
                             .child(control(("review-migration", index), language.text("Review", "查看"))
                                 .outline().disabled(self.busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.show_migration(first_run, Some(name.clone()), true);
+                                    if let Panel::Migration(plan) = &this.panel {
+                                        let batch = Box::new(plan.clone());
+                                        this.show_migration(first_run, Some(name.clone()), Some(batch));
+                                    }
                                     cx.notify();
                                 })))
                         })))
@@ -127,7 +130,11 @@ impl Desktop {
                 .child(control("migration-skip", skip_label).ghost().disabled(self.busy)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if back_to_batch {
-                            this.show_migration(first_run, None, false);
+                            if let Panel::Migration(plan) = &mut this.panel
+                                && let Some(batch) = plan.batch.take()
+                            {
+                                this.panel = Panel::Migration(*batch);
+                            }
                             cx.notify();
                         } else if first_run {
                             this.skip_first_run(window, cx);
@@ -493,7 +500,7 @@ impl Desktop {
                 .flex_col()
                 .gap_3()
                 .when(
-                    self.snapshot.scan.diagnostics.is_empty() && self.report.notes.is_empty(),
+                    self.snapshot.scan.diagnostics.is_empty() && !self.report.has_notices(),
                     |view| {
                         view.child(subtle(
                             palette,
@@ -505,6 +512,7 @@ impl Desktop {
                     self.report
                         .notes
                         .iter()
+                        .chain(&self.report.pending_cleanup)
                         .chain(&self.snapshot.scan.diagnostics)
                         .map(|item| issue(palette, language, item)),
                 ),
