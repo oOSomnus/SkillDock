@@ -1,0 +1,234 @@
+use std::ops::Range;
+
+use gpui::{AnyElement, App, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use gpui_component::text::TextView;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+use super::theme::{Palette, color};
+use gpui_component::ActiveTheme;
+
+pub(super) struct Preview(Vec<Block>);
+
+enum Block {
+    Markdown(SharedString),
+    List(Vec<(String, Preview)>),
+}
+
+struct ListSource {
+    range: Range<usize>,
+    start: Option<u64>,
+    items: Vec<Range<usize>>,
+}
+
+impl Preview {
+    pub(super) fn new(markdown: &str) -> Self {
+        Self::parse(markdown, 0)
+    }
+
+    fn parse(markdown: &str, nesting: usize) -> Self {
+        if nesting >= 8 {
+            return Self(vec![Block::Markdown(safe_markdown(markdown).into())]);
+        }
+        let mut blocks = Vec::new();
+        let mut previous = 0;
+        for list in outer_lists(markdown) {
+            let before = &markdown[previous..list.range.start];
+            if !before.trim().is_empty() {
+                blocks.push(Block::Markdown(safe_markdown(before).into()));
+            }
+            let rows = list
+                .items
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let marker = list.start.map_or_else(
+                        || "•".to_owned(),
+                        |start| format!("{}.", start.saturating_add(index as u64)),
+                    );
+                    let item = strip_marker(&markdown[item]);
+                    (marker, Self::parse(&item, nesting + 1))
+                })
+                .collect();
+            blocks.push(Block::List(rows));
+            previous = list.range.end;
+        }
+        let after = &markdown[previous..];
+        if !after.trim().is_empty() {
+            blocks.push(Block::Markdown(safe_markdown(after).into()));
+        }
+        Self(blocks)
+    }
+
+    pub(super) fn render(&self, window: &mut Window, cx: &mut App) -> AnyElement {
+        let mut key = 0;
+        self.render_blocks(&mut key, window, cx)
+    }
+
+    fn render_blocks(&self, key: &mut usize, window: &mut Window, cx: &mut App) -> AnyElement {
+        let palette = Palette::current(cx);
+        let block_id = if cx.theme().is_dark() {
+            "dark-preview-block"
+        } else {
+            "light-preview-block"
+        };
+        let children = self
+            .0
+            .iter()
+            .map(|block| match block {
+                Block::Markdown(markdown) => {
+                    *key += 1;
+                    TextView::markdown((block_id, *key), markdown.clone(), window, cx)
+                        .selectable(true)
+                        .w_full()
+                        .text_size(px(14.))
+                        .line_height(px(24.))
+                        .into_any_element()
+                }
+                Block::List(rows) => div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(rows.iter().map(|(label, item)| {
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .line_height(px(24.))
+                            .child(
+                                div()
+                                    .min_w(px(15.))
+                                    .flex_shrink_0()
+                                    .text_color(color(palette.muted))
+                                    .child(label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(item.render_blocks(key, window, cx)),
+                            )
+                    }))
+                    .into_any_element(),
+            })
+            .collect::<Vec<_>>();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .children(children)
+            .into_any_element()
+    }
+}
+
+// GPUI Component 0.5.1 can collapse the text column of a list item. Render the
+// list rows as native GPUI elements and use its Markdown widget for their contents.
+fn outer_lists(markdown: &str) -> Vec<ListSource> {
+    let mut lists = Vec::new();
+    let mut depth = 0;
+    let mut active: Option<ListSource> = None;
+    for (event, range) in Parser::new_ext(markdown, options()).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if let (0, Tag::List(start)) = (depth, &tag) {
+                    active = Some(ListSource {
+                        range: range.clone(),
+                        start: *start,
+                        items: Vec::new(),
+                    });
+                }
+                if let (1, Tag::Item, Some(list)) = (depth, &tag, active.as_mut()) {
+                    list.items.push(range);
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(list) = active.take()
+                {
+                    lists.push(list);
+                }
+            }
+            _ => {}
+        }
+    }
+    lists
+}
+
+fn strip_marker(markdown: &str) -> String {
+    let mut lines = markdown.lines();
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    let trimmed = first.trim_start();
+    let marker_width = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let padding = &trimmed[marker_width..];
+    let content = if padding.starts_with("     ") {
+        &padding[1..]
+    } else {
+        padding.trim_start()
+    };
+    let indent = " ".repeat((first.len() - content.len()).min(8));
+    let mut text = content.to_owned();
+    for line in lines {
+        text.push('\n');
+        text.push_str(line.strip_prefix(&indent).unwrap_or(line));
+    }
+    text
+}
+
+fn options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH
+}
+
+fn safe_markdown(markdown: &str) -> String {
+    let events = Parser::new_ext(markdown, options()).filter_map(|event| match event {
+        Event::Html(text) | Event::InlineHtml(text) => Some(Event::Code(text)),
+        Event::Start(Tag::Image { .. } | Tag::Link { .. })
+        | Event::End(TagEnd::Image | TagEnd::Link) => None,
+        event => Some(event),
+    });
+    let mut sanitized = String::new();
+    if pulldown_cmark_to_cmark::cmark(events, &mut sanitized, options()).is_err() {
+        return format!("~~~~\n{}\n~~~~", markdown.replace("~~~~", "~ ~~~"));
+    }
+    sanitized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_indented_code_inside_a_list_item() {
+        let document = Preview::new("-     echo hello\n");
+        let Block::List(items) = &document.0[0] else {
+            panic!("missing list")
+        };
+        let Block::Markdown(item) = &items[0].1.0[0] else {
+            panic!("missing item text")
+        };
+        assert!(
+            Parser::new(item.as_str())
+                .any(|event| matches!(event, Event::Start(Tag::CodeBlock(_))))
+        );
+    }
+
+    #[test]
+    fn keeps_list_text_and_nesting_in_the_native_preview() {
+        let document = Preview::new("# Review\n\n3. First\n   - Nested **item**\n4. Second\n");
+        let Block::List(items) = &document.0[1] else {
+            panic!("missing list")
+        };
+        assert_eq!(items[0].0, "3.");
+        assert_eq!(items[1].0, "4.");
+        let Block::Markdown(first) = &items[0].1.0[0] else {
+            panic!("missing first item")
+        };
+        assert_eq!(first.as_str(), "First");
+        assert!(matches!(items[0].1.0[1], Block::List(_)));
+    }
+}

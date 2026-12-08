@@ -1,0 +1,729 @@
+mod detail;
+mod operations;
+
+use gpui::{
+    AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, PathBuilder, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    canvas, div, point, prelude::FluentBuilder, px,
+};
+use gpui_component::{
+    Disableable, Selectable, Sizable, Size,
+    button::{Button, ButtonVariants},
+    input::Input,
+};
+use skilldock::{
+    discovery::Diagnostic,
+    i18n::Language,
+    library::{Appearance, SkillGroup},
+};
+
+use super::{Desktop, Filter, Find, Panel, Reload, Save, display_path, theme::*};
+
+impl Render for Desktop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::current(cx);
+        let narrow = window.viewport_size().width < px(925.);
+        let right = self.main_view(window, cx);
+        div()
+            .key_context("SkillDock")
+            .on_action(cx.listener(|this, _: &Find, window, cx| {
+                this.search.update(cx, |input, cx| input.focus(window, cx))
+            }))
+            .on_action(cx.listener(|this, _: &Save, window, cx| this.save(window, cx)))
+            .on_action(cx.listener(|this, _: &Reload, window, cx| this.refresh(window, cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(color(palette.canvas))
+            .text_color(color(palette.ink))
+            .font_family(FONT)
+            .text_size(px(14.))
+            .line_height(px(22.))
+            .child(self.header(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(self.sidebar(narrow, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(right),
+                    ),
+            )
+            .child(self.status(cx))
+    }
+}
+
+impl Desktop {
+    fn header(&self, cx: &Context<Self>) -> Div {
+        let language = self.language;
+        let palette = Palette::current(cx);
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_5()
+            .h(px(61.))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(color(palette.line))
+            .bg(color(palette.surface))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(skilldock_icon(palette))
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("SkillDock"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.appearance_switch(palette, cx))
+                    .child(
+                        control("language", language.text("中文", "English"))
+                            .outline()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let next = match language {
+                                    Language::English => Language::Chinese,
+                                    Language::Chinese => Language::English,
+                                };
+                                this.choose_language(next, window, cx);
+                            })),
+                    )
+                    .child(
+                        control("scan", language.text("Rescan", "重新扫描"))
+                            .ghost()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+                    )
+                    .child(
+                        control("targets", language.text("Tools & folders", "工具与目录"))
+                            .ghost()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_panel(Panel::Targets, window, cx)
+                            })),
+                    )
+                    .child(
+                        primary(
+                            palette,
+                            "add",
+                            language.text("Add folder", "添加目录"),
+                            self.busy,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_panel(Panel::AddRoot(None), window, cx)
+                        })),
+                    ),
+            )
+    }
+
+    fn appearance_switch(&self, palette: &Palette, cx: &Context<Self>) -> Div {
+        let language = self.language;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded_md()
+            .border_1()
+            .border_color(color(palette.line))
+            .bg(color(palette.canvas))
+            .children(
+                [
+                    (
+                        Appearance::System,
+                        "appearance-system",
+                        language.text("System", "跟随系统"),
+                    ),
+                    (
+                        Appearance::Light,
+                        "appearance-light",
+                        language.text("Light", "浅色"),
+                    ),
+                    (
+                        Appearance::Dark,
+                        "appearance-dark",
+                        language.text("Dark", "深色"),
+                    ),
+                ]
+                .into_iter()
+                .map(|(mode, id, label)| {
+                    let selected = self.appearance == mode;
+                    control(id, label)
+                        .ghost()
+                        .h(px(27.))
+                        .px_2()
+                        .disabled(self.busy)
+                        .text_color(color(if selected {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        }))
+                        .when(selected, |button| {
+                            button
+                                .selected(true)
+                                .bg(color(palette.selection))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_appearance(mode, window, cx)
+                        }))
+                }),
+            )
+    }
+
+    fn sidebar(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let language = self.language;
+        let palette = Palette::current(cx);
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let groups: Vec<_> = self
+            .snapshot
+            .groups
+            .iter()
+            .filter(|group| {
+                let passes_filter = match &self.filter {
+                    Filter::All => true,
+                    Filter::Conflicts => group.conflict(),
+                    Filter::Harness(harness) => group
+                        .entries
+                        .iter()
+                        .any(|entry| entry.source.readers.contains(harness)),
+                };
+                passes_filter
+                    && (query.is_empty()
+                        || group.name.to_lowercase().contains(&query)
+                        || group.description().to_lowercase().contains(&query)
+                        || group.entries.iter().any(|entry| {
+                            display_path(&entry.source.path)
+                                .to_lowercase()
+                                .contains(&query)
+                        }))
+            })
+            .collect();
+        let current_filter = match &self.filter {
+            Filter::All => language.text("All skills", "全部技能").to_owned(),
+            Filter::Conflicts => language.text("Name conflict", "同名冲突").to_owned(),
+            Filter::Harness(harness) => harness.clone(),
+        };
+        let list = div()
+            .id("skill-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_3()
+            .pb_3()
+            .when(groups.is_empty(), |this| {
+                this.child(
+                    div()
+                        .p_3()
+                        .text_color(color(palette.muted))
+                        .text_size(px(13.))
+                        .child(if self.busy {
+                            language.text("Scanning…", "正在扫描…")
+                        } else {
+                            language.text("No matching skills", "没有匹配的技能")
+                        }),
+                )
+            })
+            .children(groups.iter().map(|group| self.skill_row(group, cx)));
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(if narrow { 248. } else { 310. }))
+            .flex_shrink_0()
+            .min_h_0()
+            .bg(color(palette.sidebar))
+            .border_r_1()
+            .border_color(color(palette.line))
+            .child(
+                div()
+                    .px_4()
+                    .pt_4()
+                    .pb_2()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(Input::new(&self.search).w_full())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                control("filters", current_filter)
+                                    .ghost()
+                                    .text_color(color(palette.accent))
+                                    .px_1()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_filters = !this.show_filters;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(color(palette.muted))
+                                    .child(language.count(groups.len(), "item", "items", "项")),
+                            ),
+                    )
+                    .when(self.show_filters, |row| row.child(self.filters(cx))),
+            )
+            .child(list)
+    }
+
+    fn filters(&self, cx: &Context<Self>) -> Div {
+        let language = self.language;
+        let names = self.snapshot.present_targets();
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .pb_2()
+            .child(
+                control("filter-all", language.text("All", "全部"))
+                    .outline()
+                    .with_size(Size::Small)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.filter = Filter::All;
+                        this.show_filters = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                control(
+                    "filter-conflicts",
+                    language.text("Name conflict", "同名冲突"),
+                )
+                .outline()
+                .with_size(Size::Small)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.filter = Filter::Conflicts;
+                    this.show_filters = false;
+                    cx.notify();
+                })),
+            )
+            .children(names.into_iter().map(|name| {
+                control(key(format!("filter-{name}")), name.clone())
+                    .outline()
+                    .with_size(Size::Small)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.filter = Filter::Harness(name.clone());
+                        this.show_filters = false;
+                        cx.notify();
+                    }))
+            }))
+    }
+
+    fn skill_row(&self, group: &SkillGroup, cx: &Context<Self>) -> impl IntoElement {
+        let language = self.language;
+        let palette = Palette::current(cx);
+        let active = self.group.as_ref() == Some(&group.name);
+        let name = group.name.clone();
+        let linked = group
+            .entries
+            .iter()
+            .filter(|entry| entry.owned_by.is_some() && entry.source.target.is_some())
+            .count();
+        let state = if group.conflict() {
+            language.text("Name conflict", "同名冲突").to_owned()
+        } else if group.variants.len() > 1 {
+            language.count(
+                group.variants.len(),
+                "library version",
+                "library versions",
+                "个资料库版本",
+            )
+        } else if linked > 0 {
+            language.count(
+                linked,
+                "active location",
+                "active locations",
+                "个位置已启用",
+            )
+        } else if !group.variants.is_empty() {
+            language.text("In library", "资料库").into()
+        } else {
+            language.text("Unmanaged", "尚未接管").into()
+        };
+        control(key(format!("skill-{name}")), "")
+            .ghost()
+            .w_full()
+            .h(px(57.))
+            .px_3()
+            .justify_start()
+            .disabled(self.busy)
+            .when(active, |button| {
+                button.selected(true).bg(color(palette.selection))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_size(px(14.))
+                            .text_color(color(palette.ink))
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(color(if group.conflict() {
+                                palette.warning
+                            } else {
+                                palette.muted
+                            }))
+                            .child(state),
+                    ),
+            )
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.change_group(name.clone(), window, cx)),
+            )
+    }
+
+    fn status(&self, cx: &Context<Self>) -> Div {
+        let language = self.language;
+        let palette = Palette::current(cx);
+        let default = if self.busy {
+            language
+                .text("Reading local folders…", "正在读取本地目录…")
+                .into()
+        } else if self.initialized {
+            let sources = self
+                .snapshot
+                .scan
+                .roots
+                .iter()
+                .filter(|root| root.available)
+                .count();
+            format!(
+                "{}  /  {}",
+                language.count(self.snapshot.groups.len(), "skill", "skills", "个技能"),
+                language.count(sources, "source folder", "source folders", "个来源目录"),
+            )
+        } else {
+            language
+                .text("Waiting for the library", "等待连接资料库")
+                .into()
+        };
+        let (text, problem) = self
+            .notice
+            .as_ref()
+            .map_or((default, false), |(text, problem)| {
+                (text.get(language).to_owned(), *problem)
+            });
+        let issues = self.snapshot.scan.diagnostics.len() + self.report.notes.len();
+        div()
+            .h(px(35.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_5()
+            .bg(color(palette.surface))
+            .border_t_1()
+            .border_color(color(palette.line))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(color(if problem {
+                        palette.warning
+                    } else {
+                        palette.muted
+                    }))
+                    .child(text),
+            )
+            .when(issues > 0, |bar| {
+                bar.child(
+                    control(
+                        "issues",
+                        match language {
+                            Language::English => {
+                                format!("View {}", language.count(issues, "notice", "notices", ""))
+                            }
+                            Language::Chinese => format!("查看 {issues} 条提示"),
+                        },
+                    )
+                    .ghost()
+                    .with_size(Size::Small)
+                    .flex_shrink_0()
+                    .disabled(self.busy)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.open_panel(Panel::Issues, window, cx)
+                        }),
+                    ),
+                )
+            })
+    }
+
+    fn main_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match &self.panel {
+            Panel::Detail => self.detail(window, cx).into_any_element(),
+            Panel::Migration(plan) => self.migration(plan, cx).into_any_element(),
+            Panel::Targets => self.targets(cx).into_any_element(),
+            Panel::AddRoot(_) => self.add_root_view(cx).into_any_element(),
+            Panel::Link(plan) => self.link_preview(plan, cx).into_any_element(),
+            Panel::History => self.history_view(cx).into_any_element(),
+            Panel::Issues => self.issues_view(cx).into_any_element(),
+        }
+    }
+}
+
+fn skilldock_icon(palette: &Palette) -> impl IntoElement {
+    let ink = color(palette.accent);
+    canvas(
+        |bounds, _, _| {
+            let at = |x, y| point(px(x), px(y));
+            let mut icon = PathBuilder::stroke(px(1.65));
+
+            // A folded skill document sits inside an open dock.
+            icon.move_to(at(8.75, 16.75));
+            icon.line_to(at(8.75, 6.75));
+            icon.curve_to(at(10.25, 5.25), at(8.75, 5.25));
+            icon.line_to(at(15.1, 5.25));
+            icon.line_to(at(19.25, 9.4));
+            icon.line_to(at(19.25, 16.75));
+            icon.close();
+
+            icon.move_to(at(15.1, 5.25));
+            icon.line_to(at(15.1, 9.4));
+            icon.line_to(at(19.25, 9.4));
+
+            icon.move_to(at(5.5, 15.5));
+            icon.line_to(at(5.5, 20.25));
+            icon.curve_to(at(7.5, 22.25), at(5.5, 22.25));
+            icon.line_to(at(20.5, 22.25));
+            icon.curve_to(at(22.5, 20.25), at(22.5, 22.25));
+            icon.line_to(at(22.5, 15.5));
+
+            icon.translate(bounds.origin);
+            icon.build().ok()
+        },
+        move |_, icon, window, _| {
+            if let Some(icon) = icon {
+                window.paint_path(icon, ink);
+            }
+        },
+    )
+    .size(px(28.))
+    .flex_shrink_0()
+    .rounded(px(7.))
+    .bg(color(palette.selection))
+}
+
+fn library_version(language: Language, number: usize) -> String {
+    match language {
+        Language::English => format!("Library version {number}"),
+        Language::Chinese => format!("资料库版本 {number}"),
+    }
+}
+
+fn key(name: String) -> ElementId {
+    ElementId::Name(name.into())
+}
+
+fn control(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .label(label)
+        .h(px(34.))
+        .px_3()
+        .text_size(px(13.))
+}
+
+fn primary(
+    palette: &Palette,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    disabled: bool,
+) -> Button {
+    control(id, label)
+        .primary()
+        .disabled(disabled)
+        .text_color(color(if disabled {
+            palette.muted
+        } else {
+            palette.on_primary
+        }))
+        .when(disabled, |button| {
+            button
+                .bg(color(palette.hover))
+                .border_color(color(palette.line))
+        })
+}
+
+fn title_text(value: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(25.))
+        .line_height(px(36.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(value.into())
+}
+
+fn section_text(value: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(15.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(value.into())
+}
+
+fn subtle(palette: &Palette, value: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(13.))
+        .text_color(color(palette.muted))
+        .child(value.into())
+}
+
+fn path_label(palette: &Palette, path: String) -> Div {
+    path_text(palette, path).truncate()
+}
+
+fn path_text(palette: &Palette, path: String) -> Div {
+    div()
+        .text_size(px(12.))
+        .line_height(px(20.))
+        .font_family(MONO)
+        .text_color(color(palette.muted))
+        .child(path)
+}
+
+fn tag(palette: &Palette, label: impl Into<SharedString>, warning: bool) -> Div {
+    div()
+        .flex_shrink_0()
+        .px_2()
+        .py(px(1.))
+        .rounded_md()
+        .text_size(px(12.))
+        .bg(color(if warning {
+            palette.warning_surface
+        } else {
+            palette.sidebar
+        }))
+        .text_color(color(if warning {
+            palette.warning
+        } else {
+            palette.muted
+        }))
+        .child(label.into())
+}
+
+fn item(palette: &Palette, title: impl Into<SharedString>, path: String) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .py_3()
+        .border_b_1()
+        .border_color(color(palette.line))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .flex_1()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title.into()),
+                )
+                .when(!path.is_empty(), |row| row.child(path_label(palette, path))),
+        )
+}
+
+fn issue(palette: &Palette, language: Language, diagnostic: &Diagnostic) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .border_b_1()
+        .border_color(color(palette.line))
+        .pb_3()
+        .child(
+            div()
+                .text_color(color(palette.warning))
+                .child(diagnostic.message.get(language).to_owned()),
+        )
+        .when(!diagnostic.path.as_os_str().is_empty(), |row| {
+            row.child(path_text(palette, diagnostic.path.display().to_string()).w_full())
+        })
+}
+
+fn scroll(id: &'static str) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .min_h_0()
+        .flex_1()
+        .w_full()
+        .overflow_y_scroll()
+        .px_6()
+        .py_4()
+}
+
+fn page(
+    palette: &Palette,
+    title: impl Into<SharedString>,
+    content: impl IntoElement,
+    footer: impl IntoElement,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .child(
+            div()
+                .px_6()
+                .pt_5()
+                .pb_3()
+                .border_b_1()
+                .border_color(color(palette.line))
+                .child(title_text(title)),
+        )
+        .child(content)
+        .child(
+            div()
+                .px_6()
+                .py_3()
+                .border_t_1()
+                .border_color(color(palette.line))
+                .child(footer),
+        )
+}
