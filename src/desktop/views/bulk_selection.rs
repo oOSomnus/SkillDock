@@ -4,12 +4,11 @@
 use std::collections::BTreeSet;
 
 use gpui::prelude::FluentBuilder;
-use gpui_component::checkbox::Checkbox;
 use skilldock::i18n::Language;
 
 use super::{
-    Button, ButtonVariants, Context, Desktop, Disableable, Div, Filter, Panel, ParentElement,
-    Sizable, Size, SkillGroup, Styled, control, div, key, subtle,
+    Button, Context, Desktop, Disableable, Div, Filter, Panel, ParentElement, SkillGroup, Styled,
+    control, div, subtle,
 };
 use crate::desktop::theme::*;
 
@@ -25,8 +24,6 @@ impl Desktop {
             language.text("Select", "多选")
         };
         control("bulk-mode", label)
-            .ghost()
-            .with_size(Size::Small)
             .disabled(self.busy || !matches!(self.panel, Panel::Detail) || (empty && !selecting))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.bulk_selection = this.bulk_selection.is_none().then(BTreeSet::new);
@@ -84,8 +81,6 @@ impl Desktop {
                             "bulk-select-visible",
                             language.text("Select results", "全选当前结果"),
                         )
-                        .ghost()
-                        .with_size(Size::Small)
                         .disabled(disabled || visible_selected == visible.len())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(selected) = &mut this.bulk_selection {
@@ -96,8 +91,6 @@ impl Desktop {
                     )
                     .child(
                         control("bulk-clear", language.text("Clear", "清空"))
-                            .ghost()
-                            .with_size(Size::Small)
                             .disabled(disabled || selected.is_empty())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(selected) = &mut this.bulk_selection {
@@ -110,22 +103,13 @@ impl Desktop {
             .child(
                 div().flex().flex_wrap().gap_2().children(
                     [
-                        (
-                            "bulk-enable",
-                            language.text("Enable selected", "批量启用"),
-                            true,
-                        ),
-                        (
-                            "bulk-disable",
-                            language.text("Disable selected", "批量停用"),
-                            false,
-                        ),
+                        ("bulk-enable", language.text("Enable", "批量启用"), true),
+                        ("bulk-disable", language.text("Disable", "批量停用"), false),
                     ]
                     .into_iter()
                     .map(|(id, label, enable)| {
                         control(id, label)
                             .outline()
-                            .with_size(Size::Small)
                             .disabled(action_disabled)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.plan_bulk_links(enable, cx);
@@ -139,40 +123,5 @@ impl Desktop {
                     language.text("No detected tools", "暂无已检测的工具"),
                 ))
             })
-    }
-
-    /// Wraps a skill button with a checkbox while bulk mode is active.
-    pub(super) fn skill_list_row(
-        &self,
-        group: &SkillGroup,
-        button: Button,
-        cx: &Context<Self>,
-    ) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .flex_1()
-            .min_w_0()
-            .when_some(self.bulk_selection.as_ref(), |row, selected| {
-                let name = group.name.clone();
-                row.pl_2().gap_1().child(
-                    Checkbox::new(key(format!("bulk-skill-{name}")))
-                        .p_1()
-                        .flex_shrink_0()
-                        .checked(selected.contains(&name))
-                        .disabled(self.busy || !matches!(self.panel, Panel::Detail))
-                        .on_click(cx.listener(move |this, checked, _, cx| {
-                            if let Some(selected) = &mut this.bulk_selection {
-                                if *checked {
-                                    selected.insert(name.clone());
-                                } else {
-                                    selected.remove(&name);
-                                }
-                                cx.notify();
-                            }
-                        })),
-                )
-            })
-            .child(div().flex_1().min_w_0().child(button))
     }
 }

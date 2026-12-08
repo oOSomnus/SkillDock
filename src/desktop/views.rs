@@ -6,15 +6,15 @@ mod detail;
 mod operations;
 mod tool_skills;
 
+use accesskit::{Live, Node, Role};
 use gpui::{
-    AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, PathBuilder, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    canvas, div, point, prelude::FluentBuilder, px,
+    AnyElement, Context, Div, ElementId, Entity, FontFallbacks, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, PathBuilder, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    Disableable, Selectable, Sizable, Size,
-    button::{Button, ButtonVariants},
-    input::Input,
+    Disableable, Selectable,
+    input::{Input, InputState},
 };
 use skilldock::{
     discovery::Diagnostic,
@@ -22,12 +22,20 @@ use skilldock::{
     library::{Appearance, SkillGroup},
 };
 
-use super::{Desktop, Filter, Find, Panel, Reload, Save, display_path, theme::*};
+use super::{
+    Desktop, Filter, Find, Panel, Reload, Save,
+    accessibility::{self, Accessibility},
+    display_path,
+    theme::*,
+    widgets::Button,
+};
 
 impl Render for Desktop {
     /// Composes the whole window and binds the application-level shortcuts.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
+        let language = self.language;
+        Accessibility::begin(cx, language.text("en", "zh-CN"));
         let narrow = window.viewport_size().width < px(925.);
         let right = self.main_view(window, cx);
         div()
@@ -43,28 +51,64 @@ impl Render for Desktop {
             .overflow_hidden()
             .bg(color(palette.canvas))
             .text_color(color(palette.ink))
-            .font_family(FONT)
-            .text_size(px(14.))
-            .line_height(px(22.))
-            .child(self.header(cx))
+            .font(gpui::Font {
+                fallbacks: Some(FontFallbacks(std::sync::Arc::new(vec![
+                    CJK_FONT.to_owned(),
+                ]))),
+                ..gpui::font(FONT)
+            })
+            .text_size(px(BODY))
+            .line_height(px(24.))
+            .child(
+                accessibility::region(
+                    "toolbar",
+                    Role::Toolbar,
+                    language.text("SkillDock toolbar", "SkillDock 工具栏"),
+                    self.header(cx),
+                )
+                .flex_shrink_0(),
+            )
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .child(self.sidebar(narrow, cx))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(right),
+                        accessibility::region(
+                            "sidebar",
+                            Role::Navigation,
+                            language.text("Skill library", "技能资料库"),
+                            self.sidebar(narrow, cx),
+                        )
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .min_h_0(),
+                    )
+                    .child(
+                        accessibility::region(
+                            "main",
+                            Role::Main,
+                            language.text("Skill details and operations", "技能详情与操作"),
+                            right,
+                        )
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0(),
                     ),
             )
             .child(self.status(cx))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    |_, (), window, cx| Accessibility::end(window, cx),
+                )
+                .absolute()
+                .inset_0(),
+            )
     }
 }
 
@@ -76,11 +120,12 @@ impl Desktop {
         let palette = Palette::current(cx);
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_3()
-            .px_5()
-            .h(px(61.))
+            .px_4()
+            .min_h(px(56.))
             .flex_shrink_0()
             .border_b_1()
             .border_color(color(palette.line))
@@ -93,7 +138,7 @@ impl Desktop {
                     .child(skilldock_icon(palette))
                     .child(
                         div()
-                            .text_size(px(22.))
+                            .text_size(px(TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("SkillDock"),
                     ),
@@ -101,9 +146,10 @@ impl Desktop {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(self.appearance_switch(palette, cx))
+                    .child(self.appearance_switch(cx))
                     .child(
                         control("language", language.text("中文", "English"))
                             .outline()
@@ -118,86 +164,67 @@ impl Desktop {
                     )
                     .child(
                         control("scan", language.text("Rescan", "重新扫描"))
-                            .ghost()
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
                     )
                     .child(
                         control("targets", language.text("Tools & folders", "工具与目录"))
-                            .ghost()
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_panel(Panel::Targets, window, cx)
                             })),
                     )
                     .child(
-                        primary(
-                            palette,
-                            "add",
-                            language.text("Add folder", "添加目录"),
-                            self.busy,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_panel(Panel::AddRoot(None), window, cx)
-                        })),
+                        primary("add", language.text("Add folder", "添加目录"), self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_panel(Panel::AddRoot(None), window, cx)
+                            })),
                     ),
             )
     }
 
-    /// Segmented control for System, Light, and Dark appearance.
-    fn appearance_switch(&self, palette: &Palette, cx: &Context<Self>) -> Div {
+    /// OpenBridge palettes plus a system-following mode.
+    fn appearance_switch(&self, cx: &Context<Self>) -> Div {
         let language = self.language;
-        div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .p(px(3.))
-            .rounded_md()
-            .border_1()
-            .border_color(color(palette.line))
-            .bg(color(palette.canvas))
-            .children(
-                [
-                    (
-                        Appearance::System,
-                        "appearance-system",
-                        language.text("System", "跟随系统"),
-                    ),
-                    (
-                        Appearance::Light,
-                        "appearance-light",
-                        language.text("Light", "浅色"),
-                    ),
-                    (
-                        Appearance::Dark,
-                        "appearance-dark",
-                        language.text("Dark", "深色"),
-                    ),
-                ]
-                .into_iter()
-                .map(|(mode, id, label)| {
-                    let selected = self.appearance == mode;
-                    control(id, label)
-                        .ghost()
-                        .h(px(27.))
-                        .px_2()
-                        .disabled(self.busy)
-                        .text_color(color(if selected {
-                            palette.accent
-                        } else {
-                            palette.muted
-                        }))
-                        .when(selected, |button| {
-                            button
-                                .selected(true)
-                                .bg(color(palette.selection))
-                                .font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.choose_appearance(mode, window, cx)
-                        }))
-                }),
-            )
+        div().flex().items_center().gap_0().children(
+            [
+                (
+                    Appearance::System,
+                    "appearance-system",
+                    language.text("System", "跟随系统"),
+                ),
+                (
+                    Appearance::Bright,
+                    "appearance-bright",
+                    language.text("Bright", "明亮"),
+                ),
+                (
+                    Appearance::Light,
+                    "appearance-light",
+                    language.text("Day", "日间"),
+                ),
+                (
+                    Appearance::Dark,
+                    "appearance-dark",
+                    language.text("Dusk", "黄昏"),
+                ),
+                (
+                    Appearance::Night,
+                    "appearance-night",
+                    language.text("Night", "夜间"),
+                ),
+            ]
+            .into_iter()
+            .map(|(mode, id, label)| {
+                let selected = self.appearance == mode;
+                control(id, label)
+                    .disabled(self.busy)
+                    .selected(selected)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_appearance(mode, window, cx)
+                    }))
+            }),
+        )
     }
 
     /// Search field, filter picker, bulk controls, and the filtered skill
@@ -234,23 +261,19 @@ impl Desktop {
         };
         let list = div()
             .id("skill-list")
+            .track_scroll(&self.skill_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .px_3()
             .pb_3()
             .when(groups.is_empty() && tool.is_none(), |this| {
-                this.child(
-                    div()
-                        .p_3()
-                        .text_color(color(palette.muted))
-                        .text_size(px(13.))
-                        .child(if self.busy {
-                            language.text("Scanning…", "正在扫描…")
-                        } else {
-                            language.text("No matching skills", "没有匹配的技能")
-                        }),
-                )
+                let label = if self.busy {
+                    language.text("Scanning…", "正在扫描…")
+                } else {
+                    language.text("No matching skills", "没有匹配的技能")
+                };
+                this.child(div().p_3().child(subtle(palette, label)))
             })
             .map(|list| match tool {
                 Some(tool) => {
@@ -262,6 +285,7 @@ impl Desktop {
         div()
             .flex()
             .flex_col()
+            .flex_1()
             .w(px(if narrow { 248. } else { 310. }))
             .flex_shrink_0()
             .min_h_0()
@@ -276,7 +300,14 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(Input::new(&self.search).w_full().disabled(reviewing_bulk))
+                    .child(text_field(
+                        "search",
+                        language.text("Search skills", "搜索技能"),
+                        &self.search,
+                        Role::SearchInput,
+                        reviewing_bulk,
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -285,7 +316,6 @@ impl Desktop {
                             .justify_between()
                             .child(
                                 control("filters", current_filter)
-                                    .ghost()
                                     .disabled(self.busy || reviewing_bulk)
                                     .text_color(color(palette.accent))
                                     .px_1()
@@ -334,7 +364,6 @@ impl Desktop {
                 control("filter-all", language.text("All", "全部"))
                     .outline()
                     .disabled(self.busy)
-                    .with_size(Size::Small)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_filter(Filter::All);
                         cx.notify();
@@ -347,7 +376,6 @@ impl Desktop {
                 )
                 .outline()
                 .disabled(self.busy)
-                .with_size(Size::Small)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_filter(Filter::Conflicts);
                     cx.notify();
@@ -357,7 +385,6 @@ impl Desktop {
                 control(key(format!("filter-{name}")), name.clone())
                     .outline()
                     .disabled(self.busy)
-                    .with_size(Size::Small)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_filter(Filter::Harness(name.clone()));
                         cx.notify();
@@ -395,7 +422,7 @@ impl Desktop {
         } else {
             language.text("Unmanaged", "尚未接管").into()
         };
-        self.skill_list_row(group, self.skill_button(group, state, conflict, cx), cx)
+        self.skill_button(group, state, conflict, cx)
     }
 
     /// The clickable button inside a skill row, showing name and state.
@@ -407,55 +434,36 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Button {
         let palette = Palette::current(cx);
-        let active = self.group.as_ref() == Some(&group.name);
+        let checked = self
+            .bulk_selection
+            .as_ref()
+            .map(|selected| selected.contains(&group.name));
+        let active = checked.is_none() && self.group.as_ref() == Some(&group.name);
         let name = group.name.clone();
-        control(key(format!("skill-{name}")), "")
-            .ghost()
+        let state = state.into();
+        let button = control(key(format!("skill-{name}")), name.clone())
+            .row(state.clone())
+            .reveal_in(&self.skill_scroll)
             .w_full()
-            .h(px(57.))
-            .px_3()
-            .justify_start()
-            .disabled(self.busy)
-            .when(active, |button| {
-                button.selected(true).bg(color(palette.selection))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_size(px(14.))
-                            .text_color(color(palette.ink))
-                            .child(name.clone()),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(color(if warning {
-                                palette.warning
-                            } else {
-                                palette.muted
-                            }))
-                            .child(state.into()),
-                    ),
-            )
-            .on_click(
+            .h(px(56.))
+            .disabled(self.busy || (checked.is_some() && !matches!(self.panel, Panel::Detail)))
+            .child(row_text(palette, name.clone(), state, warning));
+        if let Some(checked) = checked {
+            button
+                .checked(checked)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(selected) = &mut this.bulk_selection {
+                        if !selected.remove(&name) {
+                            selected.insert(name.clone());
+                        }
+                        cx.notify();
+                    }
+                }))
+        } else {
+            button.selected(active).on_click(
                 cx.listener(move |this, _, window, cx| this.change_group(name.clone(), window, cx)),
             )
+        }
     }
 
     /// Bottom status bar: current notice, pending migrations, and issue count.
@@ -496,7 +504,7 @@ impl Desktop {
             + self.report.notes.len()
             + self.report.pending_cleanup.len();
         div()
-            .h(px(35.))
+            .min_h(px(TARGET))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -516,7 +524,14 @@ impl Desktop {
                     } else {
                         palette.muted
                     }))
-                    .child(text),
+                    .relative()
+                    .child(text.clone())
+                    .child({
+                        let mut node = Node::new(Role::Status);
+                        node.set_label(text);
+                        node.set_live(Live::Polite);
+                        accessibility::node(Some("library-status".into()), node)
+                    }),
             )
             .child(
                 div()
@@ -541,7 +556,6 @@ impl Desktop {
                                     },
                                 )
                                 .outline()
-                                .with_size(Size::Small)
                                 .disabled(self.busy)
                                 .on_click(cx.listener(
                                     |this, _, window, cx| this.review_pending(window, cx),
@@ -563,8 +577,6 @@ impl Desktop {
                                     Language::Chinese => format!("查看 {issues} 条提示"),
                                 },
                             )
-                            .ghost()
-                            .with_size(Size::Small)
                             .flex_shrink_0()
                             .disabled(self.busy)
                             .on_click(cx.listener(
@@ -650,58 +662,112 @@ fn key(name: String) -> ElementId {
 
 /// Standard toolbar button geometry.
 fn control(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id)
-        .label(label)
-        .h(px(34.))
-        .px_3()
-        .text_size(px(13.))
+    Button::new(id, label)
 }
 
 /// Primary action button with a disabled appearance that stays readable.
-fn primary(
-    palette: &Palette,
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
+fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>, disabled: bool) -> Button {
+    control(id, label).primary().disabled(disabled)
+}
+
+fn text_field(
+    key: &'static str,
+    label: &'static str,
+    state: &Entity<InputState>,
+    role: Role,
     disabled: bool,
-) -> Button {
-    control(id, label)
-        .primary()
-        .disabled(disabled)
-        .text_color(color(if disabled {
-            palette.muted
-        } else {
-            palette.on_primary
-        }))
-        .when(disabled, |button| {
-            button
-                .bg(color(palette.hover))
-                .border_color(color(palette.line))
-        })
+    cx: &gpui::App,
+) -> Div {
+    let palette = Palette::current(cx);
+    div()
+        .relative()
+        .w_full()
+        .h(px(TARGET))
+        .flex()
+        .items_center()
+        .child(
+            Input::new(state)
+                .w_full()
+                .disabled(disabled)
+                .bg(color(palette.input_surface)),
+        )
+        .child(accessibility::text_input(
+            key,
+            label,
+            state.clone(),
+            role,
+            disabled,
+        ))
+}
+
+fn row_text(
+    palette: &Palette,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    warning: bool,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .flex_1()
+        .min_w_0()
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .text_size(px(BODY))
+                .line_height(px(24.))
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .font_weight(FontWeight::NORMAL)
+                .text_size(px(CAPTION))
+                .line_height(px(16.))
+                .text_color(color(if warning {
+                    palette.warning
+                } else {
+                    palette.muted
+                }))
+                .child(detail.into()),
+        )
 }
 
 /// Page title text style.
 fn title_text(value: impl Into<SharedString>) -> Div {
+    let value = value.into();
     div()
-        .text_size(px(25.))
-        .line_height(px(36.))
+        .relative()
+        .text_size(px(TITLE))
+        .line_height(px(32.))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(value.into())
+        .child(value.clone())
+        .child(accessibility::label(Role::Heading, value.to_string()))
 }
 
 /// Section heading text style.
 fn section_text(value: impl Into<SharedString>) -> Div {
+    let value = value.into();
     div()
-        .text_size(px(15.))
+        .relative()
+        .text_size(px(BODY))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(value.into())
+        .child(value.clone())
+        .child(accessibility::label(Role::Heading, value.to_string()))
 }
 
 /// Muted secondary text.
 fn subtle(palette: &Palette, value: impl Into<SharedString>) -> Div {
+    let value = value.into();
     div()
-        .text_size(px(13.))
+        .relative()
+        .text_size(px(CAPTION))
         .text_color(color(palette.muted))
-        .child(value.into())
+        .child(value.clone())
+        .child(accessibility::label(Role::Label, value.to_string()))
 }
 
 /// Single-line, truncated monospace path.
@@ -712,21 +778,25 @@ fn path_label(palette: &Palette, path: String) -> Div {
 /// Wrapping monospace path.
 fn path_text(palette: &Palette, path: String) -> Div {
     div()
-        .text_size(px(12.))
+        .relative()
+        .text_size(px(CAPTION))
         .line_height(px(20.))
         .font_family(MONO)
         .text_color(color(palette.muted))
-        .child(path)
+        .child(path.clone())
+        .child(accessibility::label(Role::Label, path))
 }
 
 /// Small status tag; `warning` switches to the warning palette.
 fn tag(palette: &Palette, label: impl Into<SharedString>, warning: bool) -> Div {
+    let label = label.into();
     div()
+        .relative()
         .flex_shrink_0()
         .px_2()
         .py(px(1.))
-        .rounded_md()
-        .text_size(px(12.))
+        .rounded(px(INPUT_RADIUS))
+        .text_size(px(CAPTION))
         .bg(color(if warning {
             palette.warning_surface
         } else {
@@ -737,11 +807,13 @@ fn tag(palette: &Palette, label: impl Into<SharedString>, warning: bool) -> Div 
         } else {
             palette.muted
         }))
-        .child(label.into())
+        .child(label.clone())
+        .child(accessibility::label(Role::Label, label.to_string()))
 }
 
 /// A titled row with an optional path, used in lists and previews.
 fn item(palette: &Palette, title: impl Into<SharedString>, path: String) -> Div {
+    let title = title.into();
     div()
         .flex()
         .items_center()
@@ -759,9 +831,11 @@ fn item(palette: &Palette, title: impl Into<SharedString>, path: String) -> Div 
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(14.))
+                        .relative()
+                        .text_size(px(BODY))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(title.into()),
+                        .child(title.clone())
+                        .child(accessibility::label(Role::Label, title.to_string())),
                 )
                 .when(!path.is_empty(), |row| row.child(path_label(palette, path))),
         )
@@ -769,6 +843,7 @@ fn item(palette: &Palette, title: impl Into<SharedString>, path: String) -> Div 
 
 /// A diagnostic row: localized message plus the affected path.
 fn issue(palette: &Palette, language: Language, diagnostic: &Diagnostic) -> Div {
+    let message = diagnostic.message.get(language).to_owned();
     div()
         .flex()
         .flex_col()
@@ -778,8 +853,10 @@ fn issue(palette: &Palette, language: Language, diagnostic: &Diagnostic) -> Div 
         .pb_3()
         .child(
             div()
+                .relative()
                 .text_color(color(palette.warning))
-                .child(diagnostic.message.get(language).to_owned()),
+                .child(message.clone())
+                .child(accessibility::label(Role::Label, message)),
         )
         .when(!diagnostic.path.as_os_str().is_empty(), |row| {
             row.child(path_text(palette, diagnostic.path.display().to_string()).w_full())

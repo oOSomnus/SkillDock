@@ -3,19 +3,20 @@
 
 use std::collections::BTreeSet;
 
-use gpui::prelude::FluentBuilder;
-use gpui_component::{Selectable, input::Input, progress::Progress};
+use accesskit::{Live, Node, Role};
+use gpui::{StatefulInteractiveElement, prelude::FluentBuilder};
+use gpui_component::{Selectable, progress::Progress};
 use skilldock::{
     i18n::Language,
     library::{Choice, DeletePlan, LinkPlan, MigrationProgress, SkillGroup},
 };
 
 use super::{
-    Button, ButtonVariants, Context, Desktop, Disableable, Div, ParentElement, Styled, control,
-    display_path, div, issue, item, library_version, page, path_label, primary, px, scroll,
-    section_text, subtle, tag,
+    Button, Context, Desktop, Disableable, Div, ParentElement, Styled, control, display_path, div,
+    issue, item, library_version, page, path_label, primary, px, row_text, scroll, section_text,
+    subtle, tag, text_field,
 };
-use crate::desktop::{BulkLinkPreview, Migration, MigrationStatus, Panel, theme::*};
+use crate::desktop::{BulkLinkPreview, Migration, MigrationStatus, Panel, accessibility, theme::*};
 
 impl Desktop {
     /// Migration preview: version strategy, selectable sources, groups that
@@ -62,14 +63,14 @@ impl Desktop {
             language.text("Cancel", "取消")
         };
         page(palette, title,
-            scroll("migration-scroll").flex().flex_col().gap_4()
+            scroll("migration-scroll").track_scroll(&self.migration_scroll).flex().flex_col().gap_4()
                 .child(subtle(palette, language.text("Migration replaces the original entries with links. Restore the originals from migration history.", "迁移后，原位置会改为链接。可以在迁移记录中恢复原件。")))
                 .when(plan.entries.is_empty(), |view| view.child(subtle(palette, language.text("No skills are ready for bulk migration.", "没有可批量迁移的技能。"))))
                 .when(show_versions, |view| view.child(div().flex().flex_col().gap_2()
                     .child(div().flex().items_center().gap_2()
                         .child(section_text(language.text("Version to deploy", "迁移时使用的版本")))
                         .child(control("keep-versions", language.text("Keep separate versions", "保留各版本")).outline().disabled(self.busy)
-                            .when(matches!(plan.choice, Choice::KeepVersions), |button| button.selected(true).bg(color(palette.selection)))
+                            .when(matches!(plan.choice, Choice::KeepVersions), |button| button.selected(true))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Panel::Migration(plan) = &mut this.panel { plan.choice = Choice::KeepVersions; }
                                 cx.notify();
@@ -79,7 +80,7 @@ impl Desktop {
                         let chosen = matches!(&plan.choice, Choice::UseVariant(current) if current == &id);
                         item(palette, library_version(language, index + 1), display_path(&variant.origin))
                             .child(control(("migration-use-variant", index), if chosen { language.text("Selected version", "已选作统一版本") } else { language.text("Use this version", "选作统一版本") })
-                                .outline().disabled(self.busy).when(chosen, |button| button.selected(true).bg(color(palette.selection)))
+                                .outline().disabled(self.busy).when(chosen, |button| button.selected(true))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Panel::Migration(plan) = &mut this.panel { plan.choice = Choice::UseVariant(id.clone()); }
                                     cx.notify();
@@ -90,21 +91,31 @@ impl Desktop {
                     let checked = plan.checked.contains(&path);
                     let source = entry.clone();
                     let chosen = matches!(&plan.choice, Choice::UseEntry(current) if current.source.path == path);
-                    item(palette, entry.source.name.clone(), display_path(&path))
-                        .child(div().flex().items_center().gap_2()
-                            .when(show_versions, |row| row.child(control(("migration-use-source", index),
-                                if chosen { language.text("Selected version", "已选作统一版本") } else { language.text("Use this version", "选作统一版本") }).ghost()
-                                .disabled(self.busy).when(chosen, |button| button.selected(true).bg(color(palette.selection)))
+                    let name = entry.source.name.clone();
+                    let location = display_path(&path);
+                    let folder = path.parent().unwrap_or(&path);
+                    let short_folder = folder.ancestors().nth(2)
+                        .filter(|prefix| prefix.parent().is_some())
+                        .and_then(|prefix| folder.strip_prefix(prefix).ok())
+                        .map_or_else(|| display_path(folder), |tail| format!("…/{}", display_path(tail)));
+                    div().flex().items_center().gap_2().border_b_1().border_color(color(palette.line))
+                        .child(control(gpui::ElementId::Path(path.clone().into()), name.clone())
+                            .row(location.clone()).checked(checked).disabled(self.busy)
+                            .tooltip(location)
+                            .reveal_in(&self.migration_scroll)
+                            .h(px(56.)).flex_1().min_w_0()
+                            .child(row_text(palette, name, short_folder, false))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Panel::Migration(plan) = &mut this.panel { plan.set_checked(path.clone()); }
+                                cx.notify();
+                            })))
+                        .when(show_versions, |row| row.child(control(("migration-use-source", index),
+                                if chosen { language.text("Selected version", "已选作统一版本") } else { language.text("Use this version", "选作统一版本") })
+                                .disabled(self.busy).selected(chosen)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Panel::Migration(plan) = &mut this.panel {
                                         plan.choice = Choice::UseEntry(Box::new(source.clone()));
                                     }
-                                    cx.notify();
-                                }))))
-                            .child(control(("migration-checked", index), if checked { language.text("Selected", "已选中") } else { language.text("Skip", "跳过") })
-                                .outline().disabled(self.busy).when(checked, |button| button.selected(true).bg(color(palette.selection)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Panel::Migration(plan) = &mut this.panel { plan.set_checked(path.clone()); }
                                     cx.notify();
                                 }))))
                 })))
@@ -139,7 +150,7 @@ impl Desktop {
                     footer.child(self.migration_progress(status, palette))
                 })
                 .child(div().flex().items_center().gap_2().flex_shrink_0()
-                .child(control("migration-skip", skip_label).ghost().disabled(self.busy)
+                .child(control("migration-skip", skip_label).disabled(self.busy)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if back_to_batch {
                             if let Panel::Migration(plan) = &mut this.panel
@@ -154,7 +165,7 @@ impl Desktop {
                             this.open_panel(Panel::Detail, window, cx);
                         }
                     })))
-                .child(primary(palette, "migrate", match language {
+                .child(primary( "migrate", match language {
                     Language::English => format!("Migrate {}", language.count(count, "item", "items", "")),
                     Language::Chinese => format!("迁移 {count} 项"),
                 }, count == 0 || self.busy)
@@ -185,7 +196,14 @@ impl Desktop {
                 100.,
             ),
         };
+        let mut progress = Node::new(Role::ProgressIndicator);
+        progress.set_label(phase);
+        progress.set_min_numeric_value(0.);
+        progress.set_max_numeric_value(100.);
+        progress.set_numeric_value(percentage as f64);
+        progress.set_live(Live::Polite);
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -205,6 +223,10 @@ impl Desktop {
                     }),
             )
             .child(Progress::new().bg(color(palette.accent)).value(percentage))
+            .child(accessibility::node(
+                Some("migration-progress".into()),
+                progress,
+            ))
     }
 
     /// Confirmation page for a deletion plan.
@@ -269,7 +291,6 @@ impl Desktop {
                 .gap_2()
                 .child(
                     control("cancel-delete", language.text("Cancel", "取消"))
-                        .ghost()
                         .disabled(self.busy)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_panel(Panel::Detail, window, cx)
@@ -394,7 +415,14 @@ impl Desktop {
                         .gap_1()
                         .max_w(px(570.))
                         .child(section_text(language.text("Tool name", "工具名称")))
-                        .child(Input::new(&self.harness_field).w_full()),
+                        .child(text_field(
+                            "tool-name",
+                            language.text("Tool name", "工具名称"),
+                            &self.harness_field,
+                            Role::TextInput,
+                            self.busy,
+                            cx,
+                        )),
                 )
                 .child(
                     div()
@@ -408,12 +436,14 @@ impl Desktop {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.path_field).w_full()),
-                                )
+                                .child(div().flex_1().min_w_0().child(text_field(
+                                    "folder-path",
+                                    language.text("Folder path", "目录路径"),
+                                    &self.path_field,
+                                    Role::TextInput,
+                                    self.busy,
+                                    cx,
+                                )))
                                 .child(
                                     control(
                                         "choose-folder",
@@ -434,7 +464,6 @@ impl Desktop {
                 .child(self.back(cx, false))
                 .child(
                     primary(
-                        palette,
                         "submit-root",
                         language.text("Add and scan", "添加并扫描"),
                         self.busy,
@@ -531,7 +560,6 @@ impl Desktop {
                 .child(self.back(cx, false))
                 .child(
                     primary(
-                        palette,
                         "apply-links",
                         language.text("Apply changes", "应用变更"),
                         self.busy || plan.changes.is_empty(),
@@ -630,7 +658,6 @@ impl Desktop {
     pub(super) fn back(&self, cx: &Context<Self>, targets: bool) -> Button {
         let language = self.language;
         control("back", language.text("Back", "返回"))
-            .ghost()
             .disabled(self.busy)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_panel(

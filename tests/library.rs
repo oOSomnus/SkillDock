@@ -1273,19 +1273,17 @@ fn reports_the_backup_path_if_cleanup_after_rollback_fails() -> Result<()> {
 #[test]
 fn appearance_defaults_to_system_and_persists_changes() -> Result<()> {
     let fixture = Fixture::new()?;
-    let library = fixture.open()?;
-    assert_eq!(library.appearance()?, Appearance::System);
-    library.set_appearance(Appearance::Dark)?;
-    drop(library);
-
-    let library = fixture.open()?;
-    assert_eq!(library.appearance()?, Appearance::Dark);
-    library.set_appearance(Appearance::Light)?;
-    assert_eq!(library.appearance()?, Appearance::Light);
-    library.set_appearance(Appearance::System)?;
-    drop(library);
-
     assert_eq!(fixture.open()?.appearance()?, Appearance::System);
+    for mode in [
+        Appearance::Bright,
+        Appearance::Light,
+        Appearance::Dark,
+        Appearance::Night,
+        Appearance::System,
+    ] {
+        fixture.open()?.set_appearance(mode)?;
+        assert_eq!(fixture.open()?.appearance()?, mode);
+    }
     Ok(())
 }
 

@@ -1,23 +1,29 @@
 //! GPUI desktop application state and event handling.
 //!
-//! The library lives behind a mutex because SQLite and filesystem work run on
-//! the background executor. UI state is only mutated on the main thread, and
+//! SQLite and filesystem work is serialized on the background executor.
+//! UI state is only mutated on the main thread, and
 //! every background result carries the `work_epoch` it was started with so a
 //! stale result cannot overwrite newer work.
 
+mod accessibility;
 mod preview;
 mod theme;
 mod views;
+mod widgets;
 
 use std::{
     collections::BTreeSet,
+    fs::{File, TryLockError},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::Result;
-use gpui::{AppContext, Context, Entity, PathPromptOptions, Subscription, Task, Window, actions};
+use gpui::{
+    AppContext, Context, Entity, FocusHandle, PathPromptOptions, ScrollHandle, Subscription, Task,
+    Window, actions,
+};
 use gpui_component::input::{InputEvent, InputState};
 use skilldock::{
     discovery::Environment,
@@ -33,6 +39,36 @@ actions!(skilldock, [Find, Save, Reload]);
 
 /// How often the opened library is rescanned while the window is visible.
 const SCAN_INTERVAL: Duration = Duration::from_secs(15);
+const LIBRARY_WAIT: Duration = Duration::from_secs(10);
+
+/// Holds the desktop window lock without keeping the library locked between jobs.
+struct DesktopLibrary {
+    environment: Environment,
+    _window_lock: File,
+}
+
+impl DesktopLibrary {
+    fn open(mut environment: Environment, library: &Library) -> Result<Self> {
+        environment.data = library.data_dir().to_owned();
+        let window_lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(environment.data.join("window.lock"))?;
+        match window_lock.try_lock() {
+            Ok(()) => Ok(Self {
+                environment,
+                _window_lock: window_lock,
+            }),
+            Err(TryLockError::WouldBlock) => anyhow::bail!(Text::new(
+                "Another SkillDock window is using this library",
+                "另一个 SkillDock 窗口正在使用资料库",
+            )),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+}
 
 /// The document currently shown in the detail pane.
 #[derive(Clone, Debug, PartialEq)]
@@ -166,9 +202,8 @@ impl Filter {
 
 /// The root view and all UI state.
 pub struct Desktop {
-    /// Lazily opened library. The mutex serializes background jobs and keeps
-    /// SQLite access on one worker at a time.
-    engine: Arc<Mutex<Option<Library>>>,
+    /// Desktop instance and mutex for serializing its library jobs.
+    engine: Arc<Mutex<Option<DesktopLibrary>>>,
     /// Library data directory, shown in the tools page.
     data: PathBuf,
     /// Last received snapshot.
@@ -198,6 +233,7 @@ pub struct Desktop {
     rendered: Option<preview::Preview>,
     /// Active detail tab.
     tab: Tab,
+    tab_focus: [FocusHandle; 4],
     /// Active main panel.
     panel: Panel,
     /// Active sidebar filter.
@@ -208,6 +244,8 @@ pub struct Desktop {
     show_filters: bool,
     /// Sidebar search input.
     search: Entity<InputState>,
+    skill_scroll: ScrollHandle,
+    migration_scroll: ScrollHandle,
     /// Markdown editor input.
     editor: Entity<InputState>,
     /// Custom tool-name input.
@@ -242,6 +280,7 @@ impl Desktop {
         theme::apply(Appearance::System, window, cx);
         let language = Language::system();
         apply_widget_locale(language);
+        let accessibility_requests = accessibility::Accessibility::install(cx);
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder(language)));
         let editor = cx.new(|cx| InputState::new(window, cx).multi_line(true).soft_wrap(true));
@@ -264,8 +303,28 @@ impl Desktop {
                 cx.notify();
             }
         }));
+        subscriptions.push(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        cx.spawn_in(window, async move |view, cx| {
+            while let Ok(request) = accessibility_requests.recv().await {
+                if cx
+                    .update(|window, cx| match request {
+                        accessibility::Request::Refresh => {
+                            accessibility::Accessibility::invalidate(cx);
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        }
+                        accessibility::Request::Action(request) => {
+                            accessibility::Accessibility::dispatch(request, window, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
 
-        let engine = Arc::new(Mutex::new(None::<Library>));
+        let engine = Arc::new(Mutex::new(None::<DesktopLibrary>));
         let scan_engine = engine.clone();
         let executor = cx.background_executor().clone();
         let scan_task = cx.spawn_in(window, async move |view, cx| {
@@ -281,7 +340,15 @@ impl Desktop {
                 let Some(epoch) = epoch else { continue };
                 let engine = scan_engine.clone();
                 let result = executor
-                    .spawn(async move { engine.try_lock().ok()?.as_ref().map(Library::snapshot) })
+                    .spawn(async move {
+                        let engine = engine.try_lock().ok()?;
+                        let session = engine.as_ref()?;
+                        match Library::try_open(session.environment.clone()) {
+                            Ok(Some(library)) => Some(library.snapshot()),
+                            Ok(None) => None,
+                            Err(error) => Some(Err(error)),
+                        }
+                    })
                     .await;
                 let Some(result) = result else { continue };
                 let updated = cx.update(|window, cx| {
@@ -313,11 +380,14 @@ impl Desktop {
             document: None,
             rendered: None,
             tab: Tab::Read,
+            tab_focus: std::array::from_fn(|_| cx.focus_handle()),
             panel: Panel::Detail,
             filter: Filter::All,
             bulk_selection: None,
             show_filters: false,
             search,
+            skill_scroll: ScrollHandle::new(),
+            migration_scroll: ScrollHandle::new(),
             editor,
             harness_field,
             path_field,
@@ -362,10 +432,15 @@ impl Desktop {
                     "资料库处理线程已停止"
                 ))
             })?;
-            if engine.is_none() {
-                *engine = Some(Library::open(Environment::current()?)?);
-            }
-            job(engine.as_mut().expect("initialized library"))
+            let mut library = if let Some(session) = engine.as_ref() {
+                Library::open_wait(session.environment.clone(), LIBRARY_WAIT)?
+            } else {
+                let environment = Environment::current()?;
+                let library = Library::open_wait(environment.clone(), LIBRARY_WAIT)?;
+                *engine = Some(DesktopLibrary::open(environment, &library)?);
+                library
+            };
+            job(&mut library)
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
@@ -394,11 +469,16 @@ impl Desktop {
             window,
             cx,
             |library| {
+                let mut snapshot = library.snapshot()?;
+                if snapshot.first_run && snapshot.pending_migration_count() == 0 {
+                    library.finish_first_run()?;
+                    snapshot.first_run = false;
+                }
                 Ok((
                     library.data_dir().to_owned(),
                     library.appearance()?,
                     library.language()?,
-                    library.snapshot()?,
+                    snapshot,
                 ))
             },
             |this, (data, appearance, language, snapshot), window, cx| {

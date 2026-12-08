@@ -6,11 +6,15 @@
 
 use std::ops::Range;
 
+use accesskit::{Node, Role};
 use gpui::{AnyElement, App, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
 use gpui_component::text::TextView;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
-use super::theme::{Palette, color};
+use super::{
+    accessibility,
+    theme::{BODY, Palette, color},
+};
 use gpui_component::ActiveTheme;
 
 /// A parsed document: a sequence of Markdown blocks and native list rows.
@@ -19,9 +23,50 @@ pub(super) struct Preview(Vec<Block>);
 /// One rendered block.
 enum Block {
     /// Markdown rendered by the component library.
-    Markdown(SharedString),
+    Markdown(SharedString, Vec<SpokenBlock>),
     /// A native list; each row has a marker and nested content.
     List(Vec<(String, Preview)>),
+}
+
+struct SpokenBlock {
+    text: String,
+    heading: Option<u8>,
+}
+
+impl Block {
+    fn markdown(text: &str) -> Self {
+        let source = safe_markdown(text);
+        let mut spoken = Vec::new();
+        let mut text = String::new();
+        let mut heading = None;
+        for event in Parser::new_ext(&source, options()) {
+            match event {
+                Event::Start(Tag::Heading { level, .. }) => heading = Some(level as u8),
+                Event::Text(content) | Event::Code(content) => text.push_str(&content),
+                Event::SoftBreak | Event::HardBreak => text.push('\n'),
+                Event::End(
+                    TagEnd::Paragraph
+                    | TagEnd::Heading(_)
+                    | TagEnd::CodeBlock
+                    | TagEnd::TableRow
+                    | TagEnd::Item,
+                ) => {
+                    if !text.trim().is_empty() {
+                        spoken.push(SpokenBlock {
+                            text: std::mem::take(&mut text),
+                            heading: heading.take(),
+                        });
+                    }
+                }
+                Event::End(TagEnd::TableCell) => text.push(' '),
+                _ => {}
+            }
+        }
+        if !text.trim().is_empty() {
+            spoken.push(SpokenBlock { text, heading });
+        }
+        Self::Markdown(source.into(), spoken)
+    }
 }
 
 /// Byte ranges of one outer list in the source Markdown.
@@ -50,14 +95,14 @@ impl Preview {
     /// - list item text is sanitized recursively.
     fn parse(markdown: &str, nesting: usize) -> Self {
         if nesting >= 8 {
-            return Self(vec![Block::Markdown(safe_markdown(markdown).into())]);
+            return Self(vec![Block::markdown(markdown)]);
         }
         let mut blocks = Vec::new();
         let mut previous = 0;
         for list in outer_lists(markdown) {
             let before = &markdown[previous..list.range.start];
             if !before.trim().is_empty() {
-                blocks.push(Block::Markdown(safe_markdown(before).into()));
+                blocks.push(Block::markdown(before));
             }
             let rows = list
                 .items
@@ -77,7 +122,7 @@ impl Preview {
         }
         let after = &markdown[previous..];
         if !after.trim().is_empty() {
-            blocks.push(Block::Markdown(safe_markdown(after).into()));
+            blocks.push(Block::markdown(after));
         }
         Self(blocks)
     }
@@ -103,13 +148,32 @@ impl Preview {
             .0
             .iter()
             .map(|block| match block {
-                Block::Markdown(markdown) => {
+                Block::Markdown(markdown, spoken) => {
                     *key += 1;
-                    TextView::markdown((block_id, *key), markdown.clone(), window, cx)
-                        .selectable(true)
+                    let content =
+                        TextView::markdown((block_id, *key), markdown.clone(), window, cx)
+                            .selectable(true)
+                            .w_full()
+                            .text_size(px(BODY))
+                            .line_height(px(24.));
+                    div()
+                        .relative()
                         .w_full()
-                        .text_size(px(14.))
-                        .line_height(px(24.))
+                        .child(content)
+                        .children(spoken.iter().map(|block| {
+                            let mut node = Node::new(if block.heading.is_some() {
+                                Role::Heading
+                            } else {
+                                Role::Label
+                            });
+                            if let Some(level) = block.heading {
+                                node.set_level(level.into());
+                                node.set_label(block.text.as_str());
+                            } else {
+                                node.set_value(block.text.as_str());
+                            }
+                            accessibility::node(None, node)
+                        }))
                         .into_any_element()
                 }
                 Block::List(rows) => div()
@@ -253,7 +317,7 @@ mod tests {
         let Block::List(items) = &document.0[0] else {
             panic!("missing list")
         };
-        let Block::Markdown(item) = &items[0].1.0[0] else {
+        let Block::Markdown(item, _) = &items[0].1.0[0] else {
             panic!("missing item text")
         };
         assert!(
@@ -271,7 +335,7 @@ mod tests {
         };
         assert_eq!(items[0].0, "3.");
         assert_eq!(items[1].0, "4.");
-        let Block::Markdown(first) = &items[0].1.0[0] else {
+        let Block::Markdown(first, _) = &items[0].1.0[0] else {
             panic!("missing first item")
         };
         assert_eq!(first.as_str(), "First");

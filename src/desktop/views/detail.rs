@@ -1,17 +1,18 @@
 //! Detail pane: rendered document, editor, deployment controls, and per-skill
 //! source and version management.
 
+use accesskit::Role;
 use skilldock::{
     i18n::Language,
     library::{DeleteTarget, Entry, SkillGroup},
 };
 
 use super::{
-    ButtonVariants, Context, Desktop, Disableable, Div, IntoElement, ParentElement, Styled, Window,
-    control, display_path, div, item, key, library_version, primary, px, scroll, section_text,
-    subtle, tag, title_text,
+    Context, Desktop, Disableable, Div, IntoElement, ParentElement, Styled, Window, control,
+    display_path, div, item, key, library_version, primary, px, scroll, section_text, subtle, tag,
+    title_text,
 };
-use gpui::prelude::FluentBuilder;
+use gpui::{InteractiveElement, prelude::FluentBuilder};
 use gpui_component::{Selectable, input::Input};
 
 use crate::desktop::{Panel, Selection, Tab, theme::*};
@@ -52,15 +53,10 @@ impl Desktop {
                 .child(subtle(palette, explanation))
                 .when(!self.busy, |view| {
                     view.child(
-                        primary(
-                            palette,
-                            "empty-add",
-                            language.text("Add folder", "添加目录"),
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_panel(Panel::AddRoot(None), window, cx)
-                        })),
+                        primary("empty-add", language.text("Add folder", "添加目录"), false)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_panel(Panel::AddRoot(None), window, cx)
+                            })),
                     )
                 });
         };
@@ -105,32 +101,68 @@ impl Desktop {
         }
         .filter(|description| !description.is_empty())
         .cloned();
-        let actions = div().flex().gap_2().children(
-            [
-                (Tab::Read, language.text("Read", "阅读")),
-                (Tab::Edit, language.text("Edit", "编辑")),
-                (Tab::Deploy, language.text("Deploy", "部署")),
-                (
-                    Tab::Sources,
-                    language.text("Sources & versions", "来源与版本"),
-                ),
-            ]
-            .into_iter()
-            .map(|(tab, label)| {
-                control(key(format!("tab-{tab:?}")), label)
-                    .ghost()
-                    .disabled(self.busy || (tab == Tab::Edit && !managed))
-                    .when(self.tab == tab, |button| {
-                        button
-                            .selected(true)
-                            .bg(color(palette.selection))
-                            .text_color(color(palette.accent))
-                    })
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.change_tab(tab, window, cx)),
-                    )
-            }),
-        );
+        let tab_stop = self
+            .tab_focus
+            .iter()
+            .position(|focus| focus.is_focused(window))
+            .unwrap_or(self.tab as usize);
+        let actions =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .on_key_down(
+                    cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if this.busy || event.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        let tabs: &[Tab] = if managed {
+                            &[Tab::Read, Tab::Edit, Tab::Deploy, Tab::Sources]
+                        } else {
+                            &[Tab::Read, Tab::Deploy, Tab::Sources]
+                        };
+                        let Some(index) = tabs
+                            .iter()
+                            .position(|tab| this.tab_focus[*tab as usize].is_focused(window))
+                        else {
+                            return;
+                        };
+                        let next = match event.keystroke.key.as_str() {
+                            "left" => (index + tabs.len() - 1) % tabs.len(),
+                            "right" => (index + 1) % tabs.len(),
+                            "home" => 0,
+                            "end" => tabs.len() - 1,
+                            _ => return,
+                        };
+                        this.tab_focus[tabs[next] as usize].focus(window);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .children(
+                    [
+                        (Tab::Read, language.text("Read", "阅读")),
+                        (Tab::Edit, language.text("Edit", "编辑")),
+                        (Tab::Deploy, language.text("Deploy", "部署")),
+                        (
+                            Tab::Sources,
+                            language.text("Sources & versions", "来源与版本"),
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(tab, label)| {
+                        control(key(format!("tab-{tab:?}")), label)
+                            .tab(
+                                self.tab_focus[tab as usize].clone(),
+                                tab as usize == tab_stop,
+                            )
+                            .disabled(self.busy || (tab == Tab::Edit && !managed))
+                            .selected(self.tab == tab)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.change_tab(tab, window, cx)
+                            }))
+                    }),
+                );
         let body = match self.tab {
             Tab::Read => {
                 let content = self
@@ -194,7 +226,6 @@ impl Desktop {
                                         "discard",
                                         language.text("Discard changes", "放弃更改"),
                                     )
-                                    .ghost()
                                     .disabled(self.busy || !self.dirty(cx))
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.discard(window, cx)),
@@ -202,7 +233,6 @@ impl Desktop {
                                 )
                                 .child(
                                     primary(
-                                        palette,
                                         "save",
                                         language.text("Save  Ctrl+S", "保存  Ctrl+S"),
                                         self.busy || !self.dirty(cx),
@@ -214,14 +244,25 @@ impl Desktop {
                         ),
                 )
                 .child(
-                    div().flex_1().min_h_0().child(
-                        Input::new(&self.editor)
-                            .h_full()
-                            .disabled(self.busy || self.document.is_none())
-                            .font_family(MONO)
-                            .text_size(px(14.))
-                            .line_height(px(22.)),
-                    ),
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            Input::new(&self.editor)
+                                .h_full()
+                                .disabled(self.busy || self.document.is_none())
+                                .font_family(MONO)
+                                .text_size(px(14.))
+                                .line_height(px(22.)),
+                        )
+                        .child(crate::desktop::accessibility::text_input(
+                            "skill-editor",
+                            language.text("Skill Markdown", "技能 Markdown"),
+                            self.editor.clone(),
+                            Role::MultilineTextInput,
+                            self.busy || self.document.is_none(),
+                        )),
                 )
                 .into_any_element(),
             Tab::Deploy => self.deploy_view(group, cx).into_any_element(),
@@ -263,7 +304,12 @@ impl Desktop {
                             .overflow_hidden()
                     }))
                     .children(selected_source.map(|item| subtle(palette, item)))
-                    .child(actions),
+                    .child(crate::desktop::accessibility::region(
+                        "details-tabs",
+                        Role::TabList,
+                        language.text("Skill views", "技能视图"),
+                        actions,
+                    )),
             )
             .child(
                 div()
@@ -303,7 +349,6 @@ impl Desktop {
                         let name = name.clone();
                         row.child(
                             primary(
-                                palette,
                                 "migrate-group",
                                 if group.conflict() {
                                     language.text("Resolve name conflict", "解决同名冲突")
@@ -377,7 +422,6 @@ impl Desktop {
                             )
                             .child(
                                 control(("delete-version", index), language.text("Delete", "删除"))
-                                    .ghost()
                                     .disabled(self.busy)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.plan_delete(target.clone(), window, cx)
@@ -437,7 +481,6 @@ impl Desktop {
                                                     ("source-import", index),
                                                     language.text("Copy to library", "复制到库"),
                                                 )
-                                                .ghost()
                                                 .disabled(self.busy)
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
@@ -453,7 +496,6 @@ impl Desktop {
                                             ("delete-source", index),
                                             language.text("Delete", "删除"),
                                         )
-                                        .ghost()
                                         .disabled(self.busy)
                                         .on_click(
                                             cx.listener(move |this, _, window, cx| {
@@ -537,7 +579,6 @@ impl Desktop {
                             )
                             .child(
                                 primary(
-                                    palette,
                                     "enable-all",
                                     language.text("Enable all", "全部启用"),
                                     self.busy || targets.is_empty(),
