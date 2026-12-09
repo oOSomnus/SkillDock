@@ -15,18 +15,30 @@ cargo run --locked
 
 Choose System, Bright, Day, Dusk, or Night in the toolbar. System uses Day or Dusk to match the desktop appearance. SkillDock saves the palette and interface language between launches. The language button switches between English and Simplified Chinese. See the [OpenBridge implementation and verification notes](docs/openbridge.md).
 
-## Install a skill directly
+## Use the command line
 
 Install the `skilldock` command with `cargo install --path . --locked`. Run it without arguments to open the desktop. Use `--no-default-features` with Cargo to build the command without the desktop dependencies.
 
+Every invocation with arguments is headless and uses the same library and scan roots as the desktop. Start with `skilldock -h`: each command shows only its own subcommands, and `skilldock <command> <subcommand> -h` shows one operation's operands and output.
+
 ```sh
-skilldock install-prompt
-skilldock install -- /path/to/skill-directory
+skilldock -h
+skilldock deploy -h
+skilldock deploy enable -h
 ```
 
-Paste the output of `install-prompt` into an agent session to have it prepare and install a requested skill. Pass the directory that contains `SKILL.md` and the rest of the package to `install`. The command prints the skill name and version ID separated by a tab. Installing the same package again returns its existing ID.
+Preview a change first, then apply the printed token:
 
-`install` copies the package into the library without migration. Use the desktop's deployment panel to enable it for individual tools. You can leave SkillDock open during installation. The new version appears on the next automatic scan when the window is idle, or after **Rescan**. Use the same `SKILLDOCK_HOME` or `XDG_DATA_HOME` configuration for the desktop and CLI.
+```sh
+skilldock deploy enable variant <version-id> tool Codex
+skilldock deploy enable --apply <token> -- variant <version-id> tool Codex
+```
+
+`status`, `list`, `show`, `import`, `files`, `tools`, `migrate`, and `delete` cover the rest of the local library workflow. Preview rows and `confirm` tokens are tab-separated; warnings and notes go to stderr. `files read` writes exact bytes, so redirect it for binary output.
+
+Pass the directory that contains `SKILL.md` and the rest of the package to `install`. The command copies the package into the library without migration or tool activation and prints the skill name and version ID separated by a tab. Installing the same package again returns its existing ID.
+
+You can leave SkillDock open during CLI operations. New versions appear on the next automatic scan when the window is idle, or after **Rescan**. Use the same `SKILLDOCK_HOME` or `XDG_DATA_HOME` configuration for the desktop and CLI.
 
 ## Manage skills
 
