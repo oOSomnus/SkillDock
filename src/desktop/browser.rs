@@ -2,16 +2,20 @@
 
 use std::{
     collections::BTreeSet,
+    fs::{File, Permissions},
+    io,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    process::Command,
     sync::Arc,
 };
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use gpui::{AppContext, Context, Focusable, RenderImage, ScrollHandle, Window, point, px};
 use gpui_component::input::InputState;
 use skilldock::{
     i18n::LocalizedText as Text,
-    library::{Document, Entry, Library, PackageItem, PackageItemKind, PackageSource},
+    library::{Document, Entry, Library, PackageItem, PackageItemKind, PackageSource, Snapshot},
 };
 
 use super::{
@@ -34,6 +38,8 @@ pub(super) struct FileBrowser {
     pub scroll: ScrollHandle,
     pub reading_scroll: ScrollHandle,
     retired_image: Option<Arc<RenderImage>>,
+    // Desktop handlers can return before their app opens the copy.
+    opened_attachments: Vec<tempfile::TempDir>,
 }
 
 impl FileBrowser {
@@ -101,6 +107,34 @@ struct Listing {
     selected: Option<(PathBuf, FileRead)>,
 }
 
+pub(super) struct MemberFreshness {
+    selection: Selection,
+    path: PathBuf,
+    revision: (u64, Option<blake3::Hash>),
+}
+
+impl MemberFreshness {
+    pub fn is_stale(&self, library: &Library, snapshot: &Snapshot) -> bool {
+        let source = match &self.selection {
+            Selection::Library(id) => PackageSource::Variant(id),
+            Selection::Source(path) => {
+                let Some(entry) = snapshot
+                    .groups
+                    .iter()
+                    .flat_map(|group| &group.entries)
+                    .find(|entry| &entry.source.path == path)
+                else {
+                    return true;
+                };
+                PackageSource::Entry(entry)
+            }
+        };
+        library
+            .read_package_file(source, &self.path)
+            .map_or(true, |file| file.preview_revision() != self.revision)
+    }
+}
+
 fn list_and_read(
     library: &Library,
     source: PackageSource<'_>,
@@ -123,14 +157,19 @@ fn list_and_read(
         })
         .map(|path| (path.to_owned(), read_file(library, source, path)))
         .or_else(|| {
-            items
+            let mut first_failure = None;
+            for item in items
                 .iter()
                 .filter(|item| matches!(item.kind, PackageItemKind::File | PackageItemKind::Link))
-                .find_map(|item| {
-                    read_file(library, source, &item.path)
-                        .ok()
-                        .map(|file| (item.path.clone(), Ok(file)))
-                })
+            {
+                match read_file(library, source, &item.path) {
+                    Ok(file) => return Some((item.path.clone(), Ok(file))),
+                    Err(error) => {
+                        first_failure.get_or_insert_with(|| (item.path.clone(), Err(error)));
+                    }
+                }
+            }
+            first_failure
         });
     Ok(Listing { items, selected })
 }
@@ -155,6 +194,19 @@ impl Desktop {
         }
     }
 
+    pub(super) fn active_member_freshness(&self) -> Option<MemberFreshness> {
+        let path = self.files.selected.as_ref()?;
+        let file = self.files.active.as_ref()?.as_ref().ok()?;
+        if path == Path::new("SKILL.md") && file.document.is_some() {
+            return None; // The scan already reads the primary document.
+        }
+        Some(MemberFreshness {
+            selection: self.selection.clone()?,
+            path: path.clone(),
+            revision: file.revision,
+        })
+    }
+
     /// Lists the selected package and opens its active file in one background job.
     pub(super) fn load_selected(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.busy {
@@ -165,10 +217,10 @@ impl Desktop {
             return;
         };
         let current = self.files.selected.clone();
-        self.work(
+        self.work_result(
             window,
             cx,
-            move |library| Ok(list_and_read(library, package.source(), current.as_deref())),
+            move |library| list_and_read(library, package.source(), current.as_deref()),
             |this, result, window, cx| {
                 this.files.listed = true;
                 let listing = match result {
@@ -259,7 +311,7 @@ impl Desktop {
         self.files.selected = Some(path.clone());
         self.files.clear_active();
         self.files.reset_reading_scroll();
-        self.work(
+        self.work_result(
             window,
             cx,
             move |library| {
@@ -268,7 +320,10 @@ impl Desktop {
                     None => read_file(library, package.source(), &path),
                 })
             },
-            |this, file, window, cx| this.show_file(Some(file), window, cx),
+            |this, result, window, cx| {
+                let file = result.unwrap_or_else(|error| Err(Text::from_error(&error)));
+                this.show_file(Some(file), window, cx);
+            },
         );
     }
 
@@ -278,7 +333,12 @@ impl Desktop {
             cx.drop_image(image, Some(window));
         }
         self.files.active = active;
-        if self.tab == Tab::Edit && !self.files.editable() {
+        let read_only = match &self.files.active {
+            Some(Ok(file)) => !file.editable,
+            Some(Err(_)) => false,
+            None => self.files.listing_error.is_none(),
+        };
+        if self.tab == Tab::Edit && read_only {
             self.tab = Tab::Read;
         }
         if self.files.editable() {
@@ -389,8 +449,106 @@ impl Desktop {
         self.work(
             window,
             cx,
-            move |library| library.package_file_path(package.source(), &path),
-            |_, path, _, cx| cx.open_with_system(&path),
+            move |library| {
+                let file = library.open_package_file(package.source(), &path)?;
+                Ok((file, path))
+            },
+            |_, (mut file, path), window, cx| {
+                let task = cx.background_executor().spawn(async move {
+                    let directory = tempfile::Builder::new()
+                        .prefix("skilldock-open-")
+                        .permissions(Permissions::from_mode(0o700))
+                        .tempdir()?;
+                    let copy = directory
+                        .path()
+                        .join(path.file_name().expect("validated file name"));
+                    let mut output = File::options()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&copy)?;
+                    io::copy(&mut file, &mut output)?;
+                    drop(output);
+                    let status = Command::new("xdg-open").arg(&copy).status()?;
+                    ensure!(status.success(), "xdg-open: {status}");
+                    Ok::<_, anyhow::Error>(directory)
+                });
+                cx.spawn_in(window, async move |view, cx| {
+                    let result = task.await;
+                    let _ = cx.update(|_, cx| {
+                        view.update(cx, |this, cx| match result {
+                            Ok(directory) => this.files.opened_attachments.push(directory),
+                            Err(error) => {
+                                this.notice = Some((
+                                    Text::from_error(&error).prefixed(Text::new(
+                                        "Could not open this file in a system app",
+                                        "无法用系统应用打开此文件",
+                                    )),
+                                    true,
+                                ));
+                                cx.notify();
+                            }
+                        })
+                    });
+                })
+                .detach();
+            },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skilldock::discovery::Environment;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn default_selection_preserves_the_first_error_only_when_no_file_opens() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let pack = home.path().join(".agents/skills/demo");
+        fs::create_dir_all(&pack)?;
+        fs::write(pack.join("SKILL.md"), "---\nname: demo\n---\n")?;
+        let library = Library::open(Environment::under(home.path().to_owned(), None))?;
+        let snapshot = library.snapshot()?;
+        let source = PackageSource::Entry(&snapshot.groups[0].entries[0]);
+        fs::remove_file(pack.join("SKILL.md"))?;
+        symlink("missing-first", pack.join("a.md"))?;
+        symlink("missing-second", pack.join("b.md"))?;
+        let (path, result) = list_and_read(&library, source, None)?.selected.unwrap();
+        assert_eq!(path, Path::new("a.md"));
+        assert!(result.is_err());
+
+        fs::write(pack.join("usable.txt"), "Usable")?;
+        let (path, result) = list_and_read(&library, source, None)?.selected.unwrap();
+        assert_eq!(path, Path::new("usable.txt"));
+        assert!(result.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn member_freshness_uses_the_opened_bytes_when_scan_digests_match() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let pack = home.path().join(".agents/skills/demo");
+        fs::create_dir_all(&pack)?;
+        fs::write(pack.join("SKILL.md"), "---\nname: demo\n---\n")?;
+        let path = PathBuf::from("attachment");
+        fs::write(pack.join(&path), b"\0A")?;
+        let library = Library::open(Environment::under(home.path().to_owned(), None))?;
+        let before = library.snapshot()?;
+        let entry = &before.groups[0].entries[0];
+
+        fs::write(pack.join(&path), b"\0B")?;
+        let file = library.read_package_file(PackageSource::Entry(entry), &path)?;
+        let member = MemberFreshness {
+            selection: Selection::Source(entry.source.path.clone()),
+            path: path.clone(),
+            revision: file.preview_revision(),
+        };
+        fs::write(pack.join(path), b"\0A")?;
+        let after = library.snapshot()?;
+        assert_eq!(entry.digest, after.groups[0].entries[0].digest);
+        assert!(member.is_stale(&library, &after));
+        Ok(())
     }
 }

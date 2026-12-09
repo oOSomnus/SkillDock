@@ -3,7 +3,10 @@
 use std::{
     io::Cursor,
     path::Path,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Result, ensure};
@@ -30,10 +33,12 @@ pub(super) struct LoadedFile {
     pub preview: FilePreview,
     pub size: u64,
     pub editable: bool,
+    pub revision: (u64, Option<blake3::Hash>),
 }
 
 impl LoadedFile {
     pub fn new(path: &Path, file: PackageFile) -> Self {
+        let revision = file.preview_revision();
         let extension = path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -74,6 +79,7 @@ impl LoadedFile {
             preview,
             size: file.size,
             editable: file.editable,
+            revision,
         }
     }
 }
@@ -106,15 +112,26 @@ fn svg(source: &str) -> Result<RgbaImage> {
         fonts.load_system_fonts();
         Arc::new(fonts)
     });
+    let rejected_resource = AtomicBool::new(false);
     let options = usvg::Options {
         fontdb: FONTS.clone(),
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_string: Box::new(|_, _| None),
-            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| {
+                rejected_resource.store(true, Ordering::Relaxed);
+                None
+            }),
+            resolve_data: Box::new(|_, _, _| {
+                rejected_resource.store(true, Ordering::Relaxed);
+                None
+            }),
         },
         ..Default::default()
     };
     let tree = usvg::Tree::from_str(source, &options)?;
+    ensure!(
+        !rejected_resource.load(Ordering::Relaxed),
+        "SVG uses unsupported image resources"
+    );
     let size = tree.size();
     let scale = (IMAGE_DIMENSION_LIMIT as f32 / size.width().max(size.height())).min(1.);
     let width = (size.width() * scale).ceil() as u32;
@@ -135,4 +152,25 @@ fn svg(source: &str) -> Result<RgbaImage> {
         })
         .collect();
     Ok(RgbaImage::from_raw(width, height, rgba).expect("one RGBA pixel per SVG pixel"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_svg_previews_but_rejected_image_resources_use_the_error_fallback() {
+        let vector = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+            <rect width="10" height="10" fill="red"/>
+        </svg>"#;
+        assert!(svg(vector).is_ok());
+        for href in ["data:image/png;base64,iVBORw0KGgo=", "file:///missing.png"] {
+            let image = format!(r#"<image width="10" height="10" href="{href}"/>"#);
+            let source = vector.replace("</svg>", &format!("{image}</svg>"));
+            assert!(matches!(
+                image_preview(svg(&source)),
+                FilePreview::ImageError
+            ));
+        }
+    }
 }

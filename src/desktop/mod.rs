@@ -325,19 +325,26 @@ impl Desktop {
                 executor.timer(SCAN_INTERVAL).await;
                 let Ok(Ok(epoch)) = cx.update(|_, cx| {
                     view.update(cx, |this, _| {
-                        (this.initialized && !this.busy).then_some(this.work_epoch)
+                        (this.initialized && !this.busy)
+                            .then(|| (this.work_epoch, this.active_member_freshness()))
                     })
                 }) else {
                     break;
                 };
-                let Some(epoch) = epoch else { continue };
+                let Some((epoch, member)) = epoch else {
+                    continue;
+                };
                 let engine = scan_engine.clone();
                 let result = executor
                     .spawn(async move {
                         let engine = engine.try_lock().ok()?;
                         let session = engine.as_ref()?;
                         match Library::try_open(session.environment.clone()) {
-                            Ok(Some(library)) => Some(library.snapshot()),
+                            Ok(Some(library)) => Some(library.snapshot().map(|snapshot| {
+                                let member_stale = member
+                                    .is_some_and(|member| member.is_stale(&library, &snapshot));
+                                (snapshot, member_stale)
+                            })),
                             Ok(None) => None,
                             Err(error) => Some(Err(error)),
                         }
@@ -419,6 +426,20 @@ impl Desktop {
         job: impl FnOnce(&mut Library) -> Result<T> + Send + 'static,
         done: impl FnOnce(&mut Desktop, T, &mut Window, &mut Context<Desktop>) + 'static,
     ) {
+        self.work_result(window, cx, job, |this, result, window, cx| match result {
+            Ok(value) => done(this, value, window, cx),
+            Err(error) => this.notice = Some((Text::from_error(&error), true)),
+        });
+    }
+
+    /// Lets a caller render a job failure in its own pane, including library-open timeouts.
+    fn work_result<T: Send + 'static>(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        job: impl FnOnce(&mut Library) -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Desktop, Result<T>, &mut Window, &mut Context<Desktop>) + 'static,
+    ) {
         if self.busy {
             return;
         }
@@ -450,10 +471,7 @@ impl Desktop {
                 view.update(cx, |this, cx| {
                     this.busy = false;
                     this.migration_status = None;
-                    match result {
-                        Ok(value) => done(this, value, window, cx),
-                        Err(error) => this.notice = Some((Text::from_error(&error), true)),
-                    }
+                    done(this, result, window, cx);
                     cx.notify();
                 })
             });
@@ -516,12 +534,12 @@ impl Desktop {
     /// Reload the selected tree when any member of the package changes.
     fn receive_background_scan(
         &mut self,
-        result: Result<Snapshot>,
+        result: Result<(Snapshot, bool)>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(snapshot) => {
+            Ok((snapshot, member_stale)) => {
                 self.record_scan(&snapshot);
                 if !self.dirty(cx)
                     && !matches!(
@@ -530,10 +548,18 @@ impl Desktop {
                     )
                 {
                     let selection = (self.group.clone(), self.selection.clone());
-                    let revision = self.selected_package_revision();
+                    let (revision, _) = self.selected_revisions();
                     self.update_snapshot(snapshot);
+                    let (package_revision, document_revision) = self.selected_revisions();
+                    let primary_stale =
+                        self.files.selected.as_deref() == Some(Path::new("SKILL.md"))
+                            && self.files.document().is_some_and(|document| {
+                                Some(document.revision) != document_revision
+                            });
                     if selection != (self.group.clone(), self.selection.clone())
-                        || revision != self.selected_package_revision()
+                        || revision != package_revision
+                        || primary_stale
+                        || member_stale
                         || (self.selection.is_some() && (revision.is_none() || !self.files.listed))
                     {
                         self.files.invalidate(&self.selection);
@@ -678,26 +704,22 @@ impl Desktop {
             .find(|group| Some(&group.name) == self.group.as_ref())
     }
 
-    /// Returns the revision of the selected package as recorded by the
-    /// snapshot, used to detect an external change after a rescan.
-    fn selected_package_revision(&self) -> Option<blake3::Hash> {
-        let group = self.group()?;
-        match self.selection.as_ref()? {
-            Selection::Library(id) => {
-                group
-                    .variants
-                    .iter()
-                    .find(|variant| &variant.id == id)?
-                    .digest
-            }
-            Selection::Source(path) => {
-                group
-                    .entries
-                    .iter()
-                    .find(|entry| &entry.source.path == path)?
-                    .digest
-            }
+    /// The scanned revisions of the selected package and its primary document.
+    fn selected_revisions(&self) -> (Option<blake3::Hash>, Option<blake3::Hash>) {
+        match (self.group(), &self.selection) {
+            (Some(group), Some(Selection::Library(id))) => group
+                .variants
+                .iter()
+                .find(|variant| &variant.id == id)
+                .map(|variant| (variant.digest, variant.document_revision)),
+            (Some(group), Some(Selection::Source(path))) => group
+                .entries
+                .iter()
+                .find(|entry| &entry.source.path == path)
+                .map(|entry| (entry.digest, entry.source.document_revision)),
+            _ => None,
         }
+        .unwrap_or_default()
     }
 
     /// Keeps the current selection if it still exists, otherwise selects the

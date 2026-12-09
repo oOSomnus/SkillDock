@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::Read,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
@@ -185,7 +186,7 @@ fn package_file_access_stays_inside_the_package_and_protects_primary_metadata() 
         outside.as_path(),
     ] {
         assert!(library.read_package_file(source, bad).is_err(), "{bad:?}");
-        assert!(library.package_file_path(source, bad).is_err(), "{bad:?}");
+        assert!(library.open_package_file(source, bad).is_err(), "{bad:?}");
         assert!(
             library
                 .save_package_file(&variant.id, bad, revision, "bad edit")
@@ -219,6 +220,70 @@ fn single_file_installations_list_only_their_own_document() -> Result<()> {
             .read_package_file(source, Path::new("other.md"))
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn reads_source_primary_through_a_sibling_alias_only_when_its_target_is_inside() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let pack = fixture.pack(".agents/skills", "review", "Review")?;
+    let document = pack.join("SKILL.md");
+    fs::rename(&document, pack.join("entry.md"))?;
+    symlink(&pack, pack.with_file_name("sibling"))?;
+    symlink("../sibling/entry.md", &document)?;
+    symlink("../sibling/entry.md", pack.join("other.md"))?;
+
+    let library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let entry = group(&snapshot, "review")
+        .entries
+        .iter()
+        .find(|entry| entry.source.path == pack)
+        .unwrap();
+    let source = PackageSource::Entry(entry);
+    assert_eq!(
+        library.read_entry(entry)?.text,
+        description("review", "Review")
+    );
+    assert!(matches!(
+        library
+            .read_package_file(source, Path::new("SKILL.md"))?
+            .contents,
+        PackageContents::Text(_)
+    ));
+    assert!(
+        library
+            .read_package_file(source, Path::new("other.md"))
+            .is_err()
+    );
+
+    let outside = pack.with_file_name("external.md");
+    fs::write(&outside, description("review", "Outside"))?;
+    fs::remove_file(&document)?;
+    symlink(outside, &document)?;
+    assert!(library.read_entry(entry).is_err());
+    Ok(())
+}
+
+#[test]
+fn opened_attachment_keeps_the_validated_file_when_its_path_is_replaced() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let pack = fixture.pack(".agents/skills", "review", "Review")?;
+    let attachment = Path::new("manual.pdf");
+    fs::write(pack.join(attachment), b"%PDF-1.7\n")?;
+    let library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let source = PackageSource::Entry(&group(&snapshot, "review").entries[0]);
+    let mut opened = library.open_package_file(source, attachment)?;
+
+    let outside = fixture.home.join("other.pdf");
+    fs::write(&outside, b"Other contents")?;
+    fs::remove_file(pack.join(attachment))?;
+    symlink(outside, pack.join(attachment))?;
+    let mut contents = Vec::new();
+    opened.read_to_end(&mut contents)?;
+    assert_eq!(contents, b"%PDF-1.7\n");
+    assert!(library.open_package_file(source, attachment).is_err());
     Ok(())
 }
 

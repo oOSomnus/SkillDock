@@ -54,6 +54,18 @@ pub struct PackageFile {
     pub editable: bool,
 }
 
+impl PackageFile {
+    /// Fingerprints what the browser can display, including the size of unbuffered files.
+    pub fn preview_revision(&self) -> (u64, Option<blake3::Hash>) {
+        let revision = match &self.contents {
+            PackageContents::Text(document) => Some(document.revision),
+            PackageContents::Bytes(bytes) => Some(blake3::hash(bytes)),
+            PackageContents::TooLarge => None,
+        };
+        (self.size, revision)
+    }
+}
+
 struct Location {
     target: PathBuf,
     shape: Shape,
@@ -83,9 +95,14 @@ impl Location {
             return Ok(self.target.clone());
         }
 
-        let actual = package::resolve_link(&self.target, path, |part| {
-            part.starts_with(&self.target) || self.target.starts_with(part)
-        })
+        let actual = if path == self.primary {
+            // The main document has historically been accepted by its canonical endpoint.
+            self.target.join(path).canonicalize()
+        } else {
+            package::resolve_link(&self.target, path, |part| {
+                part.starts_with(&self.target) || self.target.starts_with(part)
+            })
+        }
         .localized(Text::new(
             "The file is missing, inaccessible, or links outside this skill",
             "文件已丢失、无法访问或链接到技能包外",
@@ -99,6 +116,29 @@ impl Location {
 
     fn editable(&self, path: &Path, actual: &Path) -> bool {
         path == self.primary || actual == self.target.join(path)
+    }
+
+    fn validate_member_name(
+        &self,
+        path: &Path,
+        actual: &Path,
+        name: &str,
+        text: &str,
+    ) -> Result<()> {
+        if self
+            .resolve(&self.primary)
+            .is_ok_and(|primary| primary == actual)
+            || path == self.primary
+        {
+            ensure!(
+                package::parse_metadata(text)?.name == name,
+                Text::new(
+                    format!("Keep the name {name} because existing deployments use it"),
+                    format!("名称需保持为 {name}，已部署的目录使用这个名称")
+                )
+            );
+        }
+        Ok(())
     }
 }
 
@@ -180,11 +220,9 @@ impl Library {
         })
     }
 
-    /// Resolves and revalidates a regular file for an explicit system-open action.
-    pub fn package_file_path(&self, source: PackageSource<'_>, path: &Path) -> Result<PathBuf> {
-        let actual = self.package_location(source)?.resolve(path)?;
-        open_file(&actual)?;
-        Ok(actual)
+    /// Opens a validated package member without handing out a pathname to reopen.
+    pub fn open_package_file(&self, source: PackageSource<'_>, path: &Path) -> Result<File> {
+        open_file(&self.package_location(source)?.resolve(path)?)
     }
 
     /// Reads the primary document of an installation.
@@ -230,19 +268,7 @@ impl Library {
             text.len() as u64 <= DOCUMENT_LIMIT,
             Text::new("The document exceeds 8 MiB", "文档超过 8 MiB")
         );
-        if path == location.primary
-            || location
-                .resolve(&location.primary)
-                .is_ok_and(|primary| primary == actual)
-        {
-            ensure!(
-                package::parse_metadata(text)?.name == name,
-                Text::new(
-                    format!("Keep the name {name} because existing deployments use it"),
-                    format!("名称需保持为 {name}，已部署的目录使用这个名称")
-                )
-            );
-        }
+        location.validate_member_name(path, &actual, &name, text)?;
         let (stamp, mode) = with_parent(&actual, |anchored| {
             let file = package::regular_file(anchored)?;
             let info = file.metadata()?;
@@ -270,7 +296,10 @@ impl Library {
                 output.sync_all()?;
                 Ok(())
             },
-            |_, original| ensure_unchanged_document(original, revision),
+            |_, original| {
+                ensure_unchanged_document(original, revision)?;
+                location.validate_member_name(path, &actual, &name, text)
+            },
         )?;
         Ok(Document {
             text: text.to_owned(),
@@ -335,4 +364,45 @@ fn list_directory(root: &Path, relative: &Path, items: &mut Vec<PackageItem>) ->
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn member_name_is_checked_again_after_the_primary_link_moves() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let location = Location::directory(root.path().canonicalize()?);
+        let path = Path::new("b.md");
+        let current = "---\nname: demo\ndescription: Demo\n---\n";
+        let changed = "---\nname: renamed\ndescription: Demo\n---\n";
+        let target = location.target.join(path);
+        let primary = location.target.join(SKILL_FILE);
+        fs::write(location.target.join("a.md"), current)?;
+        fs::write(&target, current)?;
+        symlink("a.md", &primary)?;
+        location.validate_member_name(path, &target, "demo", changed)?;
+
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        journal::initialize(&db)?;
+        let result = journal::change(
+            &mut db,
+            &target,
+            false,
+            journal::identity(&target)?,
+            |staged, _| {
+                fs::write(staged, changed)?;
+                fs::remove_file(&primary)?;
+                symlink(path, &primary)?;
+                Ok(())
+            },
+            |_, _| location.validate_member_name(path, &target, "demo", changed),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&primary)?, current);
+        Ok(())
+    }
 }

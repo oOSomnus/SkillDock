@@ -23,7 +23,11 @@ impl Desktop {
         let language = self.language;
         let palette = Palette::current(cx);
         let narrow = window.viewport_size().width < px(925.);
-        let editing = self.tab == Tab::Edit;
+        let editing = self.tab == Tab::Edit
+            && self.files.editable()
+            && self.editor_file.as_ref().is_some_and(|(owner, path)| {
+                Some(owner) == self.selection.as_ref() && Some(path) == self.files.selected.as_ref()
+            });
         let dirty = self.dirty(cx);
         let path = self
             .files
@@ -211,12 +215,21 @@ impl Desktop {
             .to_string_lossy()
             .into_owned();
         let path = item.path.display().to_string();
-        let description = match &item.issue {
+        let mut description = match &item.issue {
             Some(issue) => format!("{path}\n{}", issue.get(self.language)),
             None => path,
         };
         let is_folder = item.kind == PackageItemKind::Directory;
         let expanded = self.files.expanded.contains(&item.path);
+        if is_folder {
+            // The AT-SPI bridge does not expose AccessKit's expanded property.
+            description.push('\n');
+            description.push_str(if expanded {
+                self.language.text("Expanded", "已展开")
+            } else {
+                self.language.text("Collapsed", "已折叠")
+            });
+        }
         let selected = self.files.selected.as_ref() == Some(&item.path);
         let item = item.clone();
         control(key(format!("package-item:{:?}", item.path)), name.clone())
@@ -364,26 +377,35 @@ impl Desktop {
                     cx,
                 ),
             },
-            Some(Err(error)) => subtle(palette, error.get(language).to_owned()),
+            Some(Err(error)) => self.file_load_error(error.get(language), cx),
             None if self.busy => subtle(palette, language.text("Loading files…", "正在加载文件…")),
-            None if self.files.listing_error.is_some() => subtle(
-                palette,
-                self.files
-                    .listing_error
-                    .as_ref()
-                    .unwrap()
-                    .get(language)
-                    .to_owned(),
-            ),
-            None => subtle(
-                palette,
-                language.text("No readable file is selected.", "请选择可读取的文件。"),
-            ),
+            None => match &self.files.listing_error {
+                Some(error) => self.file_load_error(error.get(language), cx),
+                None => subtle(
+                    palette,
+                    language.text("No readable file is selected.", "请选择可读取的文件。"),
+                ),
+            },
         };
         scroll("package-reading")
             .track_scroll(&self.files.reading_scroll)
             .child(content)
             .into_any_element()
+    }
+
+    fn file_load_error(&self, message: &str, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(subtle(Palette::current(cx), message.to_owned()))
+            .child(
+                control("retry-file", self.language.text("Retry", "重试"))
+                    .outline()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.load_selected(window, cx))),
+            )
     }
 
     fn attachment_details(
