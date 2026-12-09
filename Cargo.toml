@@ -38,6 +38,9 @@ serde_yaml_ng = "0.10"
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = "0.13"
+
 [patch.crates-io]
 # GPUI's tar dependency uses the old Linux ENOATTR alias removed in libc 0.2.190.
 xattr = { path = "vendor/xattr" }

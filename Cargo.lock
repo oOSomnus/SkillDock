@@ -5603,6 +5603,7 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
  "uuid",
+ "x11rb",
 ]
 
 [[package]]
