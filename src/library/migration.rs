@@ -191,7 +191,7 @@ impl Library {
     /// Copies one installation into the library without changing its source.
     pub fn import(&mut self, selection: &Entry) -> Result<Variant> {
         let scan = self.scan()?;
-        let mut known = self.variants()?;
+        let mut known = self.variants(None)?;
         self.ensure_variant(selection, &scan, &mut known)
     }
 
@@ -252,7 +252,7 @@ impl Library {
             &name,
             Shape::Directory,
             digest,
-            &mut self.variants()?,
+            &mut self.variants(Some(&name))?,
         )
     }
 
@@ -291,7 +291,7 @@ impl Library {
         });
         let scan = self.scan()?;
         let mut report = Report::default();
-        let mut known = self.variants()?;
+        let mut known = self.variants(None)?;
         let selected = match choice {
             Choice::KeepVersions => None,
             Choice::UseEntry(entry) => Some(self.ensure_variant(&entry, &scan, &mut known)?),

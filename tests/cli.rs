@@ -1,11 +1,16 @@
 use std::{
     fs,
+    os::unix::ffi::OsStrExt,
     path::Path,
     process::{Command, Output},
+    time::Instant,
 };
 
 use anyhow::Result;
-use skilldock::{discovery::Environment, library::Library};
+use skilldock::{
+    discovery::Environment,
+    library::{Library, SnapshotCache},
+};
 
 fn cli(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_skilldock"));
@@ -147,5 +152,114 @@ fn rejects_invalid_packages_and_rolls_back_failed_registration() -> Result<()> {
     assert!(source.join("references/note.md").is_file());
     database.execute_batch("DROP TRIGGER reject_import;")?;
     installed(install()?)?;
+    Ok(())
+}
+
+#[test]
+fn reinstall_reuses_only_a_matching_visible_version() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source");
+    let home = dir.path().join("home");
+    let environment = Environment::under(home.clone(), None);
+    let install = || cli(&home).arg("install").arg(&source).output();
+
+    skill(&source, "local-skill", "Damaged version")?;
+    let damaged = installed(install()?)?;
+    let stored = environment.data.join("skills");
+    fs::remove_file(stored.join(&damaged).join("local-skill/SKILL.md"))?;
+    skill(&source, "local-skill", "Matching version")?;
+    let hidden = installed(install()?)?;
+
+    // A tombstone may outlive the cleanup of the payload it hides.
+    let database = rusqlite::Connection::open(environment.data.join("library.sqlite3"))?;
+    database.execute("INSERT INTO deleted_variants (id) VALUES (?)", [&hidden])?;
+    drop(database);
+    let unrelated = dir.path().join("unrelated");
+    skill(&unrelated, "unrelated", "Unrelated version")?;
+    assert!(
+        cli(&home)
+            .arg("install")
+            .arg(&unrelated)
+            .output()?
+            .status
+            .success()
+    );
+
+    let mut cache = SnapshotCache::default();
+    let library = Library::open(environment.clone())?;
+    let before = library.background_snapshot(&mut cache)?;
+    drop(library);
+    assert_eq!(before.groups[0].variants.len(), 1);
+    assert_eq!(before.groups[0].variants[0].id, damaged);
+
+    let visible = installed(install()?)?;
+    assert_ne!(visible, hidden);
+    assert_eq!(visible, installed(install()?)?);
+    let library = Library::open(environment)?;
+    let after = library.background_snapshot(&mut cache)?;
+    assert_eq!(after.groups[0].variants.len(), 2);
+    assert_eq!(after.groups[0].variants[1].id, visible);
+    assert_eq!(format!("{after:?}"), format!("{:?}", library.snapshot()?));
+    Ok(())
+}
+
+// Run with cargo test --release --locked --no-default-features --test cli
+// benchmark_large_library_reinstall -- --ignored --nocapture
+#[test]
+#[ignore = "release benchmark creates 1 GiB of temporary fixture data"]
+fn benchmark_large_library_reinstall() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let home = directory.path().join("home");
+    let source = directory.path().join("source");
+    let environment = Environment::under(home.clone(), None);
+    skill(&source, "local-skill", "Benchmark")?;
+    let expected = installed(cli(&home).arg("install").arg("--").arg(&source).output()?)?;
+
+    let mut database = rusqlite::Connection::open(environment.data.join("library.sqlite3"))?;
+    let transaction = database.transaction()?;
+    let asset = vec![0x8d; 8 * 1024 * 1024];
+    for index in 0..64 {
+        let name = format!("skill-{index:04}");
+        let id = uuid::Uuid::from_u128(index).to_string();
+        let package = environment.data.join("skills").join(&id).join(&name);
+        skill(&package, &name, "Unrelated version")?;
+        fs::write(package.join("asset-0"), &asset)?;
+        fs::write(package.join("asset-1"), &asset)?;
+        transaction.execute(
+            "INSERT INTO variants (id, name, origin) VALUES (?, ?, ?)",
+            rusqlite::params![id, name, source.as_os_str().as_bytes()],
+        )?;
+    }
+    transaction.commit()?;
+    drop(database);
+
+    let baseline = std::env::var_os("SKILLDOCK_PERF_BASELINE_BIN");
+    let current = std::ffi::OsString::from(env!("CARGO_BIN_EXE_skilldock"));
+    for (label, binary) in baseline
+        .map(|path| ("baseline", path))
+        .into_iter()
+        .chain([("current", current)])
+    {
+        let run = || {
+            Command::new(&binary)
+                .env("SKILLDOCK_HOME", &home)
+                .args(["install", "--"])
+                .arg(&source)
+                .output()
+        };
+        assert_eq!(installed(run()?)?, expected);
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let start = Instant::now();
+            let output = run()?;
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(installed(output)?, expected);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{label} CLI reinstall: p50={:.3} ms p95={:.3} ms",
+            times[7], times[14]
+        );
+    }
     Ok(())
 }

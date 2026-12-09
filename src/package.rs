@@ -20,12 +20,16 @@ use anyhow::{Result, bail, ensure};
 
 use crate::discovery::Shape;
 
+mod cache;
+pub(crate) use cache::FileCache;
+
 /// The document every directory package must contain.
 pub(crate) const SKILL_FILE: &str = "SKILL.md";
 /// Upper bound for one document, so a bogus package cannot exhaust memory.
 pub(crate) const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// The parts of the YAML front matter SkillDock reads.
+#[derive(Clone)]
 pub(crate) struct Metadata {
     /// Declared skill name; see [`valid_name`].
     pub name: String,
@@ -54,6 +58,10 @@ pub(crate) fn valid_name(name: &str) -> bool {
 /// `NONBLOCK` keeps a FIFO from hanging the open; the `is_file` check then
 /// rejects everything that is not a regular file.
 pub(crate) fn regular_file(path: &Path) -> Result<File> {
+    regular_file_with_metadata(path).map(|(file, _)| file)
+}
+
+fn regular_file_with_metadata(path: &Path) -> Result<(File, fs::Metadata)> {
     use rustix::fs::{Mode, OFlags, open};
 
     let fd = open(
@@ -68,13 +76,14 @@ pub(crate) fn regular_file(path: &Path) -> Result<File> {
         )
     })?;
     let file = File::from(fd);
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         bail!(Text::new(
             format!("Expected a regular file at {}", path.display()),
             format!("不是普通文件：{}", path.display())
         ));
     }
-    Ok(file)
+    Ok((file, metadata))
 }
 
 /// Reads a UTF-8 document of at most [`DOCUMENT_LIMIT`] bytes.
@@ -82,9 +91,12 @@ pub(crate) fn regular_file(path: &Path) -> Result<File> {
 /// Reads one byte past the limit so a document of exactly the limit stays
 /// valid while anything larger is rejected.
 pub(crate) fn read_document(path: &Path) -> Result<String> {
+    read_open_document(regular_file(path)?, path)
+}
+
+fn read_open_document(file: impl Read, path: &Path) -> Result<String> {
     let mut text = String::new();
-    regular_file(path)?
-        .take(DOCUMENT_LIMIT + 1)
+    file.take(DOCUMENT_LIMIT + 1)
         .read_to_string(&mut text)
         .with_localized(|| {
             Text::new(
@@ -96,6 +108,32 @@ pub(crate) fn read_document(path: &Path) -> Result<String> {
         bail!(Text::new("The document exceeds 8 MiB", "文档超过 8 MiB"));
     }
     Ok(text)
+}
+
+/// The parts of a document needed by a snapshot.
+#[derive(Clone)]
+pub(crate) struct DocumentSummary {
+    pub revision: blake3::Hash,
+    pub metadata: std::result::Result<Metadata, Text>,
+}
+
+pub(crate) fn document_summary(
+    path: &Path,
+    files: Option<&mut FileCache>,
+) -> Result<DocumentSummary> {
+    if let Some(files) = files {
+        files.document(path)
+    } else {
+        summarize_document(regular_file(path)?, path)
+    }
+}
+
+fn summarize_document(file: impl Read, path: &Path) -> Result<DocumentSummary> {
+    let text = read_open_document(file, path)?;
+    Ok(DocumentSummary {
+        revision: blake3::hash(text.as_bytes()),
+        metadata: parse_metadata(&text).map_err(|error| Text::from_error(&error)),
+    })
 }
 
 /// Splits the optional YAML front matter from the Markdown body.
@@ -149,7 +187,15 @@ pub(crate) fn parse_metadata(text: &str) -> Result<Metadata> {
 /// Symlinks are validated: every link and the `SKILL.md` document must
 /// resolve inside a directory package.
 pub(crate) fn revision(source: &Path, shape: Shape) -> Result<blake3::Hash> {
-    package_revision(source, shape, true)
+    revision_with_cache(source, shape, None)
+}
+
+pub(crate) fn revision_with_cache(
+    source: &Path,
+    shape: Shape,
+    files: Option<&mut FileCache>,
+) -> Result<blake3::Hash> {
+    package_revision(source, shape, true, files)
 }
 
 /// Hashes a package for deletion confirmation without validating links.
@@ -165,12 +211,17 @@ pub(crate) fn deletion_revision(source: &Path, shape: Shape) -> Result<blake3::H
         },
         Text::new("The package type changed", "软件包类型已更改")
     );
-    package_revision(source, shape, false)
+    package_revision(source, shape, false, None)
 }
 
 /// Shared revision implementation. `validate_links` additionally enforces
 /// that `SKILL.md` and all symlinks stay inside a directory package.
-fn package_revision(source: &Path, shape: Shape, validate_links: bool) -> Result<blake3::Hash> {
+fn package_revision(
+    source: &Path,
+    shape: Shape,
+    validate_links: bool,
+    mut files: Option<&mut FileCache>,
+) -> Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
     match shape {
         Shape::Directory => {
@@ -188,11 +239,11 @@ fn package_revision(source: &Path, shape: Shape, validate_links: bool) -> Result
             } else {
                 source
             };
-            visit_pack(source, source, &mut hasher, validate_links)?;
+            visit_pack(source, source, &mut hasher, validate_links, &mut files)?;
         }
         Shape::File => {
             hash_record(&mut hasher, b'd', Path::new(""), 0);
-            hash_file(&mut hasher, source, Path::new(SKILL_FILE))?;
+            hash_file(&mut hasher, source, Path::new(SKILL_FILE), files)?;
         }
     }
     Ok(hasher.finalize())
@@ -213,6 +264,7 @@ fn visit_pack(
     path: &Path,
     hasher: &mut blake3::Hasher,
     validate_links: bool,
+    files: &mut Option<&mut FileCache>,
 ) -> Result<()> {
     let relative = path.strip_prefix(root)?;
     let info = fs::symlink_metadata(path)?;
@@ -220,7 +272,7 @@ fn visit_pack(
         // Directory permissions do not describe package content. File executable bits do.
         hash_record(hasher, b'd', relative, 0);
         for child in children(path)? {
-            visit_pack(root, &child, hasher, validate_links)?;
+            visit_pack(root, &child, hasher, validate_links, files)?;
         }
     } else if info.is_symlink() {
         let link = fs::read_link(path)?;
@@ -250,7 +302,15 @@ fn visit_pack(
         hash_record(hasher, b'l', relative, 0);
         hash_field(hasher, link.as_os_str().as_bytes());
     } else if info.is_file() {
-        hash_file(hasher, path, relative)?;
+        if relative == Path::new(SKILL_FILE)
+            && let Some(digest) = files
+                .as_deref()
+                .and_then(|files| files.digest_seen_this_scan(path, &info))
+        {
+            hash_file_record(hasher, relative, info.mode(), digest);
+        } else {
+            hash_file(hasher, path, relative, files.as_deref_mut())?;
+        }
     } else {
         bail!(Text::new(
             format!("Unsupported file type at {}", relative.display()),
@@ -384,13 +444,36 @@ fn resolve_link_with(
 ///
 /// The contents go through a nested hasher first, so file bytes cannot be
 /// confused with the framing of later records.
-fn hash_file(hasher: &mut blake3::Hasher, path: &Path, relative: &Path) -> Result<()> {
-    let mut file = regular_file(path)?;
-    hash_record(hasher, b'f', relative, file.metadata()?.mode() & 0o777);
-    let mut contents = blake3::Hasher::new();
-    io::copy(&mut file, &mut contents)?;
-    hasher.update(contents.finalize().as_bytes());
+fn hash_file(
+    hasher: &mut blake3::Hasher,
+    path: &Path,
+    relative: &Path,
+    files: Option<&mut FileCache>,
+) -> Result<()> {
+    let (mut file, metadata) = regular_file_with_metadata(path)?;
+    let digest = match files {
+        Some(files) => files.digest(path, &mut file, &metadata)?,
+        None => hash_contents(&mut file, metadata.len())?,
+    };
+    hash_file_record(hasher, relative, metadata.mode(), digest);
     Ok(())
+}
+
+fn hash_file_record(hasher: &mut blake3::Hasher, relative: &Path, mode: u32, digest: blake3::Hash) {
+    hash_record(hasher, b'f', relative, mode & 0o777);
+    hasher.update(digest.as_bytes());
+}
+
+fn hash_contents(file: &mut File, len: u64) -> Result<blake3::Hash> {
+    let mut contents = blake3::Hasher::new();
+    // The wider BLAKE3 read buffer pays off for attachments. Small files
+    // avoid initializing that buffer.
+    if len >= 64 * 1024 {
+        contents.update_reader(file)?;
+    } else {
+        io::copy(file, &mut contents)?;
+    }
+    Ok(contents.finalize())
 }
 
 /// Writes a `(kind, relative path, mode)` record with fixed-width kind and

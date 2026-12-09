@@ -220,7 +220,7 @@ impl Desktop {
         self.work_result(
             window,
             cx,
-            move |library| list_and_read(library, package.source(), current.as_deref()),
+            move |library, _| list_and_read(library, package.source(), current.as_deref()),
             |this, result, window, cx| {
                 this.files.listed = true;
                 let listing = match result {
@@ -314,7 +314,7 @@ impl Desktop {
         self.work_result(
             window,
             cx,
-            move |library| {
+            move |library, _| {
                 Ok(match issue {
                     Some(issue) => Err(issue),
                     None => read_file(library, package.source(), &path),
