@@ -6,6 +6,8 @@
 //! stale result cannot overwrite newer work.
 
 mod accessibility;
+mod browser;
+mod file_preview;
 mod preview;
 mod theme;
 mod views;
@@ -27,10 +29,10 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use skilldock::{
     discovery::Environment,
-    i18n::{Language, LocalizedContext, LocalizedText as Text},
+    i18n::{Language, LocalizedText as Text},
     library::{
-        Appearance, Choice, DeletePlan, DeleteTarget, Document, Entry, Library, LinkPlan,
-        MigrationProgress, Report, SkillGroup, Snapshot,
+        Appearance, Choice, DeletePlan, DeleteTarget, Entry, Library, LinkPlan, MigrationProgress,
+        Report, SkillGroup, Snapshot,
     },
 };
 
@@ -70,7 +72,7 @@ impl DesktopLibrary {
     }
 }
 
-/// The document currently shown in the detail pane.
+/// The package currently shown in the detail pane.
 #[derive(Clone, Debug, PartialEq)]
 enum Selection {
     /// A library variant id.
@@ -225,12 +227,9 @@ pub struct Desktop {
     work_epoch: u64,
     /// Selected skill name.
     group: Option<String>,
-    /// Selected document within the skill.
+    /// Selected package within the skill.
     selection: Option<Selection>,
-    /// Document loaded for the current selection.
-    document: Option<Document>,
-    /// Parsed preview of the loaded document.
-    rendered: Option<preview::Preview>,
+    files: browser::FileBrowser,
     /// Active detail tab.
     tab: Tab,
     tab_focus: [FocusHandle; 4],
@@ -246,8 +245,10 @@ pub struct Desktop {
     search: Entity<InputState>,
     skill_scroll: ScrollHandle,
     migration_scroll: ScrollHandle,
-    /// Markdown editor input.
+    /// Package text editor input.
     editor: Entity<InputState>,
+    editor_file: Option<(Selection, PathBuf)>,
+    _editor_subscription: Subscription,
     /// Custom tool-name input.
     harness_field: Entity<InputState>,
     /// Custom folder-path input.
@@ -287,16 +288,8 @@ impl Desktop {
         let harness_field =
             cx.new(|cx| InputState::new(window, cx).placeholder(tool_placeholder(language)));
         let path_field = cx.new(|cx| InputState::new(window, cx).placeholder("/home/…/skills"));
-        let mut subscriptions: Vec<_> = [&search, &editor]
-            .into_iter()
-            .map(|input| {
-                cx.subscribe(input, |_, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        cx.notify();
-                    }
-                })
-            })
-            .collect();
+        let editor_subscription = Self::watch_input(&editor, cx);
+        let mut subscriptions = vec![Self::watch_input(&search, cx)];
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             if this.appearance == Appearance::System {
                 theme::apply(this.appearance, window, cx);
@@ -377,8 +370,7 @@ impl Desktop {
             work_epoch: 0,
             group: None,
             selection: None,
-            document: None,
-            rendered: None,
+            files: browser::FileBrowser::default(),
             tab: Tab::Read,
             tab_focus: std::array::from_fn(|_| cx.focus_handle()),
             panel: Panel::Detail,
@@ -389,6 +381,8 @@ impl Desktop {
             skill_scroll: ScrollHandle::new(),
             migration_scroll: ScrollHandle::new(),
             editor,
+            editor_file: None,
+            _editor_subscription: editor_subscription,
             harness_field,
             path_field,
             add_folder_visit: 0,
@@ -401,6 +395,14 @@ impl Desktop {
         };
         this.refresh(window, cx);
         this
+    }
+
+    fn watch_input(input: &Entity<InputState>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
     }
 
     /// Runs one library job on the background executor and applies its result
@@ -511,9 +513,7 @@ impl Desktop {
     /// Applies a periodic scan result unless the user is editing or a
     /// confirmation panel is open.
     ///
-    /// The selected revision is compared after the update: if the document
-    /// changed on disk, its preview and editor text are dropped rather than
-    /// showing stale content.
+    /// Reload the selected tree when any member of the package changes.
     fn receive_background_scan(
         &mut self,
         result: Result<Snapshot>,
@@ -530,17 +530,13 @@ impl Desktop {
                     )
                 {
                     let selection = (self.group.clone(), self.selection.clone());
-                    let revision = self
-                        .document
-                        .as_ref()
-                        .map(|document| document.revision)
-                        .or_else(|| self.selected_document_revision());
+                    let revision = self.selected_package_revision();
                     self.update_snapshot(snapshot);
                     if selection != (self.group.clone(), self.selection.clone())
-                        || revision != self.selected_document_revision()
+                        || revision != self.selected_package_revision()
+                        || (self.selection.is_some() && (revision.is_none() || !self.files.listed))
                     {
-                        self.document = None;
-                        self.rendered = None;
+                        self.files.invalidate(&self.selection);
                         if matches!(self.panel, Panel::Detail) {
                             self.load_selected(window, cx);
                         }
@@ -611,13 +607,11 @@ impl Desktop {
         });
     }
 
-    /// Replaces the snapshot and drops the current document so it cannot be
-    /// shown against new state.
+    /// Replaces the snapshot and invalidates the current package contents.
     fn receive_snapshot(&mut self, snapshot: Snapshot) {
-        self.document = None;
-        self.rendered = None;
         self.record_scan(&snapshot);
         self.update_snapshot(snapshot);
+        self.files.invalidate(&self.selection);
     }
 
     /// Updates status-bar counters from a snapshot without replacing it.
@@ -684,9 +678,9 @@ impl Desktop {
             .find(|group| Some(&group.name) == self.group.as_ref())
     }
 
-    /// Returns the revision of the selected document as recorded by the
+    /// Returns the revision of the selected package as recorded by the
     /// snapshot, used to detect an external change after a rescan.
-    fn selected_document_revision(&self) -> Option<blake3::Hash> {
+    fn selected_package_revision(&self) -> Option<blake3::Hash> {
         let group = self.group()?;
         match self.selection.as_ref()? {
             Selection::Library(id) => {
@@ -694,15 +688,14 @@ impl Desktop {
                     .variants
                     .iter()
                     .find(|variant| &variant.id == id)?
-                    .document_revision
+                    .digest
             }
             Selection::Source(path) => {
                 group
                     .entries
                     .iter()
                     .find(|entry| &entry.source.path == path)?
-                    .source
-                    .document_revision
+                    .digest
             }
         }
     }
@@ -773,55 +766,12 @@ impl Desktop {
         cx.notify();
     }
 
-    /// Loads the selected document in the background.
-    ///
-    /// A source entry is captured before spawning so a concurrent snapshot
-    /// cannot swap the selection under the job.
-    fn load_selected(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.document = None;
-        self.rendered = None;
-        let Some(selection) = self.selection.clone() else {
-            return;
-        };
-        let info = match &selection {
-            Selection::Library(_) => None,
-            Selection::Source(path) => self.group().and_then(|group| {
-                group
-                    .entries
-                    .iter()
-                    .find(|entry| &entry.source.path == path)
-                    .cloned()
-            }),
-        };
-        self.work(
-            window,
-            cx,
-            move |library| match selection {
-                Selection::Library(id) => library.read_variant(&id),
-                Selection::Source(_) => library.read_entry(&info.localized(Text::new(
-                    "There is no readable skill document",
-                    "没有可读的技能文档",
-                ))?),
-            },
-            |this, document, window, cx| this.show_document(document, window, cx),
-        );
-    }
-
-    /// Displays a loaded document in both the preview and the editor.
-    fn show_document(&mut self, document: Document, window: &mut Window, cx: &mut Context<Self>) {
-        self.rendered = Some(preview::Preview::new(document.body()));
-        self.editor.update(cx, |input, cx| {
-            input.set_value(document.text.clone(), window, cx)
-        });
-        self.document = Some(document);
-    }
-
     /// Whether the editor has unsaved changes against the loaded document.
     fn dirty(&self, cx: &Context<Self>) -> bool {
         self.tab == Tab::Edit
             && self
-                .document
-                .as_ref()
+                .files
+                .document()
                 .is_some_and(|document| self.editor.read(cx).value().as_ref() != document.text)
     }
 
@@ -850,57 +800,6 @@ impl Desktop {
         }
     }
 
-    /// Saves the editor contents to the selected library variant.
-    ///
-    /// The revision captured when the document was opened is passed to the
-    /// library, which rejects the write if the file changed externally.
-    fn save(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.dirty(cx) {
-            return;
-        }
-        let (Some(Selection::Library(id)), Some(document)) =
-            (self.selection.clone(), self.document.as_ref())
-        else {
-            return;
-        };
-        let revision = document.revision;
-        let text = self.editor.read(cx).value().to_string();
-        self.work(
-            window,
-            cx,
-            move |library| {
-                let document = library.save(&id, revision, &text)?;
-                Ok((document, library.snapshot()))
-            },
-            |this, (document, snapshot), window, cx| {
-                let refresh_error = match snapshot {
-                    Ok(snapshot) => {
-                        this.receive_snapshot(snapshot);
-                        None
-                    }
-                    Err(error) => Some(error),
-                };
-                this.show_document(document, window, cx);
-                this.notice = Some(match refresh_error {
-                    Some(error) => (
-                        Text::from_error(&error).prefixed(Text::new(
-                            "Saved, but could not refresh the library",
-                            "已保存，但无法刷新资料库",
-                        )),
-                        true,
-                    ),
-                    None => (
-                        Text::new(
-                            "Saved. Linked tools can read the updated file.",
-                            "已保存。使用此版本的工具可以读取更新后的文件。",
-                        ),
-                        false,
-                    ),
-                });
-            },
-        );
-    }
-
     /// Discards unsaved edits by reloading the selected document.
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
@@ -912,7 +811,10 @@ impl Desktop {
 
     /// Switches detail tabs, refusing to leave unsaved edits.
     fn change_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || (self.tab != tab && !self.may_leave(cx)) {
+        if self.busy
+            || (tab == Tab::Edit && !self.files.editable())
+            || (self.tab != tab && !self.may_leave(cx))
+        {
             return;
         }
         self.tab = tab;
@@ -936,7 +838,7 @@ impl Desktop {
             self.add_folder_visit += 1;
         }
         self.panel = panel;
-        if returning && self.document.is_none() {
+        if returning && !self.files.listed {
             self.load_selected(window, cx);
         }
         cx.notify();
@@ -1424,9 +1326,9 @@ impl Desktop {
         );
     }
 
-    /// Selects a document from the sources list and returns to the read tab.
+    /// Selects a package from the sources list and returns to the read tab.
     fn source_selected(&mut self, selection: Selection, window: &Window, cx: &mut Context<Self>) {
-        if !self.may_leave(cx) {
+        if self.busy || !self.may_leave(cx) {
             return;
         }
         self.selection = Some(selection);

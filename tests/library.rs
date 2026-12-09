@@ -10,7 +10,10 @@ use anyhow::Result;
 use skilldock::{
     discovery::Environment,
     i18n::Language,
-    library::{Appearance, Choice, DeleteTarget, Library, MigrationProgress, SkillGroup, Snapshot},
+    library::{
+        Appearance, Choice, DeleteTarget, Library, MigrationProgress, PackageContents,
+        PackageItemKind, PackageSource, SkillGroup, Snapshot,
+    },
 };
 
 /// A temporary home directory with a library rooted inside it.
@@ -50,6 +53,173 @@ impl Fixture {
 /// Builds a minimal valid `SKILL.md` with `name` and `body`.
 fn description(name: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: Example skill\n---\n\n# {body}\n")
+}
+
+#[test]
+fn browses_nested_packages_and_saves_scripts_in_place() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let pack = fixture.pack(".agents/skills", "review", "Review")?;
+    let script = Path::new("scripts/check.sh");
+    fs::create_dir_all(pack.join("scripts/nested"))?;
+    fs::write(pack.join(script), "#!/bin/sh\necho before\n")?;
+    fs::set_permissions(pack.join(script), fs::Permissions::from_mode(0o751))?;
+    fs::write(pack.join("scripts/nested/notes.md"), "# Notes")?;
+    fs::write(pack.join(".config"), "enabled=true")?;
+    fs::write(pack.join("manual.pdf"), b"%PDF-1.7\n")?;
+    symlink("scripts", pack.join("alias-dir"))?;
+    symlink(script, pack.join("alias-script"))?;
+
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let entries = &group(&snapshot, "review").entries;
+    let source = PackageSource::Entry(&entries[0]);
+    let tree = library.package_files(source)?;
+    assert_eq!(tree[0].path, Path::new("SKILL.md"));
+    assert!(tree.iter().any(|item| item.path == Path::new(".config")));
+    assert!(
+        tree.iter()
+            .any(|item| item.path == Path::new("scripts/nested/notes.md"))
+    );
+    assert!(
+        tree.iter()
+            .any(|item| item.path == Path::new("alias-dir") && item.kind == PackageItemKind::Link)
+    );
+    assert!(
+        !tree
+            .iter()
+            .any(|item| item.path.starts_with("alias-dir/check.sh"))
+    );
+    assert!(!library.read_package_file(source, script)?.editable);
+    assert!(matches!(
+        library
+            .read_package_file(source, Path::new("manual.pdf"))?
+            .contents,
+        PackageContents::Bytes(_)
+    ));
+
+    assert_eq!(
+        library
+            .migrate(entries, Choice::KeepVersions, false)?
+            .changed,
+        1
+    );
+    let snapshot = library.snapshot()?;
+    let variant = &group(&snapshot, "review").variants[0];
+    let source = PackageSource::Variant(&variant.id);
+    let file = library.read_package_file(source, script)?;
+    assert!(file.editable);
+    let PackageContents::Text(original) = file.contents else {
+        panic!("expected script text")
+    };
+    let alias = library.read_package_file(source, Path::new("alias-script"))?;
+    assert!(matches!(alias.contents, PackageContents::Text(_)));
+    assert!(!alias.editable);
+
+    let updated = "#!/bin/sh\necho after\n";
+    library.save_package_file(&variant.id, script, original.revision, updated)?;
+    assert_eq!(fs::read_to_string(pack.join(script))?, updated);
+    assert_eq!(
+        fs::metadata(pack.join(script))?.permissions().mode() & 0o777,
+        0o751
+    );
+    assert_ne!(
+        group(&library.snapshot()?, "review").variants[0].digest,
+        variant.digest
+    );
+    assert_eq!(
+        library.read_variant(&variant.id)?.text,
+        description("review", "Review")
+    );
+    assert!(
+        library
+            .save_package_file(&variant.id, script, original.revision, "stale edit")
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(pack.join(script))?, updated);
+    Ok(())
+}
+
+#[test]
+fn package_file_access_stays_inside_the_package_and_protects_primary_metadata() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let pack = fixture.pack(".agents/skills", "review", "Review")?;
+    let backing = Path::new("entry.md");
+    fs::rename(pack.join("SKILL.md"), pack.join(backing))?;
+    symlink(backing, pack.join("SKILL.md"))?;
+    let mut library = fixture.open()?;
+    let variant = library.install_from_directory(&pack)?;
+    let source = PackageSource::Variant(&variant.id);
+    let root = variant.document.parent().unwrap();
+    let text = description("review", "Review");
+    let revision = blake3::hash(text.as_bytes());
+    assert!(
+        library
+            .save_package_file(
+                &variant.id,
+                backing,
+                revision,
+                &description("renamed", "Bad name")
+            )
+            .is_err()
+    );
+    library.save(&variant.id, revision, &description("review", "Updated"))?;
+    assert!(variant.document.is_symlink());
+
+    let outside = fixture.home.join("private.txt");
+    fs::write(&outside, &text)?;
+    symlink(&outside, root.join("outside"))?;
+    symlink("missing", root.join("dangling"))?;
+    fs::File::create(root.join("large.bin"))?.set_len(8 * 1024 * 1024 + 1)?;
+    let tree = library.package_files(source)?;
+    assert!(tree.iter().any(|item| item.path == Path::new("dangling")));
+    assert!(matches!(
+        library
+            .read_package_file(source, Path::new("large.bin"))?
+            .contents,
+        PackageContents::TooLarge
+    ));
+    for bad in [
+        Path::new("outside"),
+        Path::new("dangling"),
+        Path::new("../private.txt"),
+        outside.as_path(),
+    ] {
+        assert!(library.read_package_file(source, bad).is_err(), "{bad:?}");
+        assert!(library.package_file_path(source, bad).is_err(), "{bad:?}");
+        assert!(
+            library
+                .save_package_file(&variant.id, bad, revision, "bad edit")
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(outside)?, text);
+    Ok(())
+}
+
+#[test]
+fn single_file_installations_list_only_their_own_document() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.home.join(".pi/agent/skills");
+    fs::create_dir_all(&root)?;
+    let filename = Path::new("loose.md");
+    fs::write(root.join(filename), description("loose", "Single file"))?;
+    fs::write(root.join("other.md"), description("other", "Other file"))?;
+    let library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let source = PackageSource::Entry(&group(&snapshot, "loose").entries[0]);
+    let tree = library.package_files(source)?;
+    assert_eq!(tree.len(), 1);
+    assert_eq!(tree[0].path, filename);
+    let file = library.read_package_file(source, filename)?;
+    assert!(file.primary && !file.editable);
+    assert!(matches!(file.contents, PackageContents::Text(_)));
+    assert!(
+        library
+            .read_package_file(source, Path::new("other.md"))
+            .is_err()
+    );
+    Ok(())
 }
 
 /// Returns the named group, panicking when a test expectation is missing.

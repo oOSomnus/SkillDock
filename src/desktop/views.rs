@@ -3,6 +3,7 @@
 
 mod bulk_selection;
 mod detail;
+mod files;
 mod operations;
 mod tool_skills;
 

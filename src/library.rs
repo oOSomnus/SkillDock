@@ -11,8 +11,7 @@ use crate::i18n::{LocalizedContext, LocalizedText as Text};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, TryLockError},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -28,10 +27,12 @@ use crate::{
 };
 
 mod deletion;
+mod files;
 mod links;
 mod migration;
 
 pub use deletion::{DeleteLocation, DeletePlan, DeleteTarget};
+pub use files::{PackageContents, PackageFile, PackageItem, PackageItemKind, PackageSource};
 pub use links::{LinkChange, LinkPlan};
 pub use migration::MigrationProgress;
 
@@ -780,7 +781,7 @@ impl Library {
     /// Unreadable contents become `None` fields rather than errors, so the UI
     /// can still show and delete a damaged variant.
     fn variant(&self, id: String, name: String, origin: PathBuf) -> Variant {
-        let pack = self.environment.data.join("skills").join(&id).join(&name);
+        let pack = self.variant_folder(&id, &name);
         let document = pack.join(SKILL_FILE);
         let contents = document
             .canonicalize()
@@ -806,8 +807,16 @@ impl Library {
     /// Looks up a visible variant, treating a tombstoned or missing id as an
     /// expected user-facing error.
     fn find_variant(&self, id: &str) -> Result<Variant> {
-        let row = self
-            .db
+        let (name, origin) = self.variant_record(id)?;
+        Ok(self.variant(id.to_owned(), name, origin))
+    }
+
+    fn variant_folder(&self, id: &str, name: &str) -> PathBuf {
+        self.environment.data.join("skills").join(id).join(name)
+    }
+
+    fn variant_record(&self, id: &str) -> Result<(String, PathBuf)> {
+        self.db
             .query_row(
                 "SELECT name, origin FROM variants
                  WHERE id = ? AND id NOT IN (SELECT id FROM deleted_variants)",
@@ -818,8 +827,7 @@ impl Library {
             .localized(Text::new(
                 "This library version is missing",
                 "资料库版本不存在",
-            ))?;
-        Ok(self.variant(id.to_owned(), row.0, row.1))
+            ))
     }
 
     /// Lists all recorded deployments.
@@ -854,95 +862,6 @@ impl Library {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
-
-    /// Reads an installation's document, rejecting a document that
-    /// canonicalizes outside its package.
-    pub fn read_entry(&self, entry: &Entry) -> Result<Document> {
-        let document = entry.source.document().localized(Text::new(
-            "Could not read the skill path",
-            "技能路径无法读取",
-        ))?;
-        let actual = document.canonicalize()?;
-        ensure!(
-            entry.source.shape == Shape::File
-                || actual.starts_with(entry.source.target.as_ref().unwrap()),
-            Text::new(
-                "The skill document points outside the skill folder",
-                "技能文档指向目录外"
-            )
-        );
-        read(&actual)
-    }
-
-    /// Reads a library variant's document, rejecting a document that
-    /// canonicalizes outside the package.
-    pub fn read_variant(&self, id: &str) -> Result<Document> {
-        let variant = self.find_variant(id)?;
-        let actual = variant.document.canonicalize()?;
-        let pack = variant.link_target(Shape::Directory);
-        ensure!(
-            actual.starts_with(pack),
-            Text::new(
-                "The library document points outside the skill folder",
-                "资料库技能文档指向目录外"
-            )
-        );
-        read(&actual)
-    }
-
-    /// Saves edited text to a library variant.
-    ///
-    /// Hidden invariants:
-    /// - the on-disk document must still have `revision`, otherwise the user
-    ///   would overwrite an external edit;
-    /// - the declared name must stay unchanged because deployed paths and
-    ///   links use it;
-    /// - writing goes through the journal, so a crash leaves either the old
-    ///   or the new document, never a partial file.
-    pub fn save(&mut self, id: &str, revision: blake3::Hash, text: &str) -> Result<Document> {
-        let variant = self.find_variant(id)?;
-        let pack = variant.link_target(Shape::Directory);
-        let actual = variant.document.canonicalize()?;
-        ensure!(
-            actual.starts_with(pack),
-            Text::new(
-                "The library document points outside the skill folder",
-                "资料库技能文档指向目录外"
-            )
-        );
-        ensure!(
-            text.len() <= 8 * 1024 * 1024,
-            Text::new("The document exceeds 8 MiB", "文档超过 8 MiB")
-        );
-        ensure!(
-            package::parse_metadata(text)?.name == variant.name,
-            Text::new(
-                format!(
-                    "Keep the name {} because existing deployments use it",
-                    variant.name
-                ),
-                format!("名称需保持为 {}，已部署的目录使用这个名称", variant.name)
-            )
-        );
-        let stamp = identity(&actual)?;
-        let permission_bits = fs::metadata(&actual)?.mode() & 0o777;
-        ensure_unchanged_document(&actual, revision)?;
-        journal::change(
-            &mut self.db,
-            &actual,
-            false,
-            stamp,
-            |staged, _| {
-                let mut output = File::options().write(true).create_new(true).open(staged)?;
-                output.set_permissions(fs::Permissions::from_mode(permission_bits))?;
-                output.write_all(text.as_bytes())?;
-                output.sync_all()?;
-                Ok(())
-            },
-            |_, original| ensure_unchanged_document(original, revision),
-        )?;
-        read(&actual)
-    }
 }
 
 /// Inserts or updates the deployment row for a managed link.
@@ -970,8 +889,12 @@ fn read(path: &Path) -> Result<Document> {
 
 /// Fails when the document on disk no longer matches `revision`.
 fn ensure_unchanged_document(path: &Path, revision: blake3::Hash) -> Result<()> {
+    ensure_document_revision(&read(path)?, revision)
+}
+
+fn ensure_document_revision(document: &Document, revision: blake3::Hash) -> Result<()> {
     ensure!(
-        read(path)?.revision == revision,
+        document.revision == revision,
         Text::new(
             "The file changed outside SkillDock. Copy your edits before reopening the document.",
             "文档已在应用外修改。编辑内容仍在，请先复制更改，再重新读取文档"

@@ -13,7 +13,7 @@ use super::{
     title_text,
 };
 use gpui::{InteractiveElement, prelude::FluentBuilder};
-use gpui_component::{Selectable, input::Input};
+use gpui_component::Selectable;
 
 use crate::desktop::{Panel, Selection, Tab, theme::*};
 
@@ -60,7 +60,7 @@ impl Desktop {
                     )
                 });
         };
-        let managed = matches!(self.selection, Some(Selection::Library(_)));
+        let can_edit = self.files.editable();
         let selected_source = match &self.selection {
             Some(Selection::Library(id)) => group
                 .variants
@@ -116,7 +116,7 @@ impl Desktop {
                         if this.busy || event.keystroke.modifiers.modified() {
                             return;
                         }
-                        let tabs: &[Tab] = if managed {
+                        let tabs: &[Tab] = if can_edit {
                             &[Tab::Read, Tab::Edit, Tab::Deploy, Tab::Sources]
                         } else {
                             &[Tab::Read, Tab::Deploy, Tab::Sources]
@@ -156,7 +156,7 @@ impl Desktop {
                                 self.tab_focus[tab as usize].clone(),
                                 tab as usize == tab_stop,
                             )
-                            .disabled(self.busy || (tab == Tab::Edit && !managed))
+                            .disabled(self.busy || (tab == Tab::Edit && !can_edit))
                             .selected(self.tab == tab)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.change_tab(tab, window, cx)
@@ -164,107 +164,7 @@ impl Desktop {
                     }),
                 );
         let body = match self.tab {
-            Tab::Read => {
-                let content = self
-                    .rendered
-                    .as_ref()
-                    .map(|document| document.render(window, cx));
-                scroll("reading")
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(690.))
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .children(content)
-                            .when(self.rendered.is_none(), |view| {
-                                view.child(subtle(
-                                    palette,
-                                    if self.busy {
-                                        language.text("Reading SKILL.md…", "正在读取 SKILL.md…")
-                                    } else {
-                                        language.text(
-                                            "This source has no readable document.",
-                                            "此来源没有可读取的文档。",
-                                        )
-                                    },
-                                ))
-                            }),
-                    )
-                    .into_any_element()
-            }
-            Tab::Edit => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .gap_3()
-                .px_6()
-                .pt_4()
-                .pb_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(subtle(
-                            palette,
-                            if self.dirty(cx) {
-                                language.text("Unsaved changes", "有未保存的更改")
-                            } else {
-                                "SKILL.md"
-                            },
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    control(
-                                        "discard",
-                                        language.text("Discard changes", "放弃更改"),
-                                    )
-                                    .disabled(self.busy || !self.dirty(cx))
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.discard(window, cx)),
-                                    ),
-                                )
-                                .child(
-                                    primary(
-                                        "save",
-                                        language.text("Save  Ctrl+S", "保存  Ctrl+S"),
-                                        self.busy || !self.dirty(cx),
-                                    )
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.save(window, cx)),
-                                    ),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .child(
-                            Input::new(&self.editor)
-                                .h_full()
-                                .disabled(self.busy || self.document.is_none())
-                                .font_family(MONO)
-                                .text_size(px(14.))
-                                .line_height(px(22.)),
-                        )
-                        .child(crate::desktop::accessibility::text_input(
-                            "skill-editor",
-                            language.text("Skill Markdown", "技能 Markdown"),
-                            self.editor.clone(),
-                            Role::MultilineTextInput,
-                            self.busy || self.document.is_none(),
-                        )),
-                )
-                .into_any_element(),
+            Tab::Read | Tab::Edit => self.file_panel(window, cx).into_any_element(),
             Tab::Deploy => self.deploy_view(group, cx).into_any_element(),
             Tab::Sources => self.sources(group, cx).into_any_element(),
         };

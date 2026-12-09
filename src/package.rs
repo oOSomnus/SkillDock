@@ -23,7 +23,7 @@ use crate::discovery::Shape;
 /// The document every directory package must contain.
 pub(crate) const SKILL_FILE: &str = "SKILL.md";
 /// Upper bound for one document, so a bogus package cannot exhaust memory.
-const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
+pub(crate) const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// The parts of the YAML front matter SkillDock reads.
 pub(crate) struct Metadata {
