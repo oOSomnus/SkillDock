@@ -23,7 +23,7 @@ use gpui_component::input::InputState;
 
 const ROOT: NodeId = NodeId(0);
 
-type RunAction = Rc<dyn Fn(ActionRequest, &mut Window, &mut App)>;
+pub(super) type RunAction = Rc<dyn Fn(ActionRequest, &mut Window, &mut App)>;
 
 pub(super) enum Request {
     Refresh,
@@ -319,11 +319,12 @@ pub(super) fn control(
 
 pub(super) fn text_input(
     key: &'static str,
-    label: &'static str,
+    label: impl Into<String>,
     state: Entity<InputState>,
     role: Role,
     disabled: bool,
 ) -> impl IntoElement {
+    let label = label.into();
     canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
@@ -331,7 +332,7 @@ pub(super) fn text_input(
                 return;
             }
             let mut node = Node::new(role);
-            node.set_label(label);
+            node.set_label(label.as_str());
             let focus = state.read(cx).focus_handle(cx);
             let value = state.read(cx).value();
             let node_id = id(("input", key));

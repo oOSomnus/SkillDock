@@ -39,6 +39,7 @@ pub(super) struct Button {
     style: Style,
     role: Role,
     tab_focus: Option<(gpui::FocusHandle, bool)>,
+    tree_item: Option<(usize, Option<bool>)>,
     row: bool,
     checked: Option<bool>,
     selected: Option<bool>,
@@ -63,6 +64,7 @@ impl Button {
             style: Style::Flat,
             role: Role::Button,
             tab_focus: None,
+            tree_item: None,
             row: false,
             checked: None,
             selected: None,
@@ -101,6 +103,19 @@ impl Button {
     pub fn tab(mut self, focus: gpui::FocusHandle, tab_stop: bool) -> Self {
         self.role = Role::Tab;
         self.tab_focus = Some((focus, tab_stop));
+        self
+    }
+
+    pub fn tree_item(
+        mut self,
+        focus: gpui::FocusHandle,
+        tab_stop: bool,
+        depth: usize,
+        expanded: Option<bool>,
+    ) -> Self {
+        self.role = Role::TreeItem;
+        self.tab_focus = Some((focus, tab_stop));
+        self.tree_item = Some((depth, expanded));
         self
     }
 
@@ -177,6 +192,12 @@ impl RenderOnce for Button {
         };
         let mut node = Node::new(self.role);
         node.set_label(self.label.as_ref());
+        if let Some((depth, expanded)) = self.tree_item {
+            node.set_level(depth);
+            if let Some(expanded) = expanded {
+                node.set_expanded(expanded);
+            }
+        }
         if let Some(description) = self.description.as_ref().filter(|text| !text.is_empty()) {
             node.set_description(description.as_ref());
         }
@@ -188,7 +209,7 @@ impl RenderOnce for Button {
             });
         }
         if let Some(selected) = self.selected {
-            if self.role == Role::Tab {
+            if matches!(self.role, Role::Tab | Role::TreeItem) {
                 node.set_selected(selected);
             } else {
                 node.set_toggled(if selected {
@@ -315,7 +336,7 @@ impl RenderOnce for Button {
                 target = target.child(focus_in_view(scroll));
             }
             let focus_for_action = focus.clone();
-            let run: Rc<dyn Fn(accesskit::ActionRequest, &mut Window, &mut App)> =
+            let run: accessibility::RunAction =
                 Rc::new(move |request, window, cx| match request.action {
                     Action::Focus => focus_for_action.focus(window),
                     Action::Click => {

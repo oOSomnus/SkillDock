@@ -194,9 +194,14 @@ fn destination_parent(
 ///
 /// Hidden invariant: the caller must keep `dir` alive for as long as the
 /// returned path is used; the path stops resolving once the descriptor closes.
-fn directory_handle(dir: &OwnedFd) -> PathBuf {
+pub(crate) fn directory_handle(dir: &OwnedFd) -> PathBuf {
     // Keep path-based filesystem operations under the directory opened without symlinks.
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+/// Opens an existing directory without following links in any component.
+pub(crate) fn open_directory(path: &Path) -> Result<Arc<OwnedFd>> {
+    destination_parent(path, false, &mut CreatedDirectories::default())
 }
 
 /// One journal row: the destination, its staging directory, and the entry

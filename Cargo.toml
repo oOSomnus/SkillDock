@@ -13,8 +13,10 @@ desktop = [
     "dep:async-channel",
     "dep:gpui",
     "dep:gpui-component",
+    "dep:image",
     "dep:pulldown-cmark",
     "dep:pulldown-cmark-to-cmark",
+    "dep:resvg",
 ]
 
 [[bin]]
@@ -30,8 +32,10 @@ blake3 = "1"
 dirs = "6"
 gpui = { version = "=0.2.2", optional = true }
 gpui-component = { version = "=0.5.1", default-features = false, optional = true }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"], optional = true }
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 pulldown-cmark-to-cmark = { version = "23", optional = true }
+resvg = { version = "0.45", default-features = false, features = ["system-fonts", "text"], optional = true }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
 serde_yaml_ng = "0.10"
