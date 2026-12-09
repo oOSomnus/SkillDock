@@ -55,4 +55,10 @@ cargo test --locked
 cargo test --locked --no-default-features
 ```
 
-The second command runs the core and CLI tests without GPUI or the desktop libraries.
+The second command runs the core and CLI tests with the desktop feature disabled.
+
+With `xvfb`, `xauth`, and a Vulkan driver installed, run the X11 shutdown regression in a private display.
+
+```sh
+xvfb-run -a cargo test --locked --test desktop_x11 -- --ignored
+```

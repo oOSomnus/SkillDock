@@ -110,12 +110,7 @@ fn launch() -> anyhow::Result<()> {
         );
         match result {
             Ok(_) => {
-                cx.on_window_closed(|cx| {
-                    if cx.windows().is_empty() {
-                        cx.quit();
-                    }
-                })
-                .detach();
+                // GPUI's Linux backends stop when the last window is destroyed.
                 cx.activate(true);
             }
             Err(error) => {
