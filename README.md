@@ -62,3 +62,9 @@ With `xvfb`, `xauth`, and a Vulkan driver installed, run the X11 shutdown regres
 ```sh
 xvfb-run -a cargo test --locked --test desktop_x11 -- --ignored
 ```
+
+The release benchmarks report median and p95 times for background scans and CLI reinstalls. Each benchmark creates about 1 GiB of temporary fixture data. Use a local filesystem that supports the scan cache, such as ext4, XFS, or Btrfs. Set `SKILLDOCK_PERF_BASELINE_BIN` to the absolute path to an earlier release binary to compare CLI times on the same fixture.
+
+```sh
+cargo test --release --locked --no-default-features benchmark_ -- --ignored --nocapture
+```

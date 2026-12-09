@@ -2,14 +2,13 @@
 //! that keep them consistent with the filesystem.
 //!
 //! The database is the source of truth for which links SkillDock manages and
-//! where they point. Filesystem contents are re-hashed whenever a snapshot is
-//! built, so a library version can be unreadable, but is never silently
-//! trusted.
+//! where they point. Snapshots inspect the filesystem, and operations verify
+//! contents before changing the library.
 
 use crate::i18n::{LocalizedContext, LocalizedText as Text};
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, TryLockError},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -23,13 +22,15 @@ use crate::{
     discovery::{self, CustomRoot, Diagnostic, Environment, Installation, Scan, Shape},
     i18n::Language,
     journal::{self, bytes, identity},
-    package::{self, SKILL_FILE},
+    package::{self, FileCache, SKILL_FILE},
 };
 
 mod deletion;
 mod files;
 mod links;
 mod migration;
+#[cfg(test)]
+mod scan_tests;
 
 pub use deletion::{DeleteLocation, DeletePlan, DeleteTarget};
 pub use files::{PackageContents, PackageFile, PackageItem, PackageItemKind, PackageSource};
@@ -43,6 +44,7 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS roots (harness TEXT NOT NULL, path BLOB NOT NULL, PRIMARY KEY (harness, path));
     CREATE TABLE IF NOT EXISTS variants (id TEXT PRIMARY KEY, name TEXT NOT NULL, origin BLOB NOT NULL);
+    CREATE INDEX IF NOT EXISTS variants_name ON variants (name);
     CREATE TABLE IF NOT EXISTS deployments (
         path BLOB PRIMARY KEY, root BLOB NOT NULL, variant TEXT NOT NULL REFERENCES variants (id), file BOOLEAN NOT NULL
     );
@@ -212,6 +214,40 @@ pub struct Snapshot {
     pub history: Vec<MigrationRecord>,
     /// Whether the initial setup has not been completed.
     pub first_run: bool,
+}
+
+/// File inspection results carried between background snapshots for one library.
+#[derive(Default)]
+pub struct SnapshotCache(FileCache);
+
+type PackageRevision = std::result::Result<blake3::Hash, Text>;
+
+#[derive(Default)]
+struct PackageInspection<'a> {
+    files: Option<&'a mut FileCache>,
+    revisions: Option<HashMap<(PathBuf, Shape), PackageRevision>>,
+}
+
+impl PackageInspection<'_> {
+    fn revision(&mut self, path: &Path, shape: Shape) -> PackageRevision {
+        let mut inspect = || {
+            package::revision_with_cache(path, shape, self.files.as_deref_mut())
+                .map_err(|error| Text::from_error(&error))
+        };
+        match &mut self.revisions {
+            Some(revisions) => revisions
+                .entry((path.to_owned(), shape))
+                .or_insert_with(inspect)
+                .clone(),
+            None => inspect(),
+        }
+    }
+}
+
+struct VariantRecord {
+    id: String,
+    name: String,
+    origin: PathBuf,
 }
 
 impl Snapshot {
@@ -620,6 +656,10 @@ impl Library {
 
     /// Loads custom roots from the database and scans the filesystem.
     fn scan(&self) -> Result<Scan> {
+        self.scan_with_cache(None)
+    }
+
+    fn scan_with_cache(&self, files: Option<&mut FileCache>) -> Result<Scan> {
         let mut query = self
             .db
             .prepare("SELECT harness, path FROM roots ORDER BY harness, path")?;
@@ -631,7 +671,7 @@ impl Library {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(discovery::scan(&self.environment, &roots))
+        Ok(discovery::scan(&self.environment, &roots, files))
     }
 
     /// Builds a consistent snapshot of library state and the filesystem.
@@ -646,15 +686,40 @@ impl Library {
     /// - the deletion check only runs for direct, unmanaged sources, since a
     ///   successful digest already validates every readable file.
     pub fn snapshot(&self) -> Result<Snapshot> {
+        self.build_snapshot(None)
+    }
+
+    /// Builds a display snapshot for an idle desktop window. Actions that
+    /// depend on current contents should use the regular snapshot and checks.
+    pub fn background_snapshot(&self, cache: &mut SnapshotCache) -> Result<Snapshot> {
+        self.background_snapshot_at(cache, Instant::now())
+    }
+
+    fn background_snapshot_at(&self, cache: &mut SnapshotCache, now: Instant) -> Result<Snapshot> {
+        cache.0.start_scan(now);
+        let result = self.build_snapshot(Some(&mut cache.0));
+        cache.0.finish_scan();
+        result
+    }
+
+    fn build_snapshot(&self, files: Option<&mut FileCache>) -> Result<Snapshot> {
+        let mut packages = PackageInspection {
+            files,
+            revisions: Some(HashMap::new()),
+        };
         let recovery = journal::recover(&self.db)?;
-        let mut scan = self.scan()?;
+        let mut scan = self.scan_with_cache(packages.files.as_deref_mut())?;
         scan.diagnostics.extend(
             recovery
                 .into_iter()
                 .map(|(path, message)| Diagnostic { path, message }),
         );
         let mut groups: BTreeMap<String, SkillGroup> = BTreeMap::new();
-        let variants = self.variants()?;
+        let variants: Vec<_> = self
+            .variant_records(None)?
+            .into_iter()
+            .map(|record| self.inspect_variant(record, &mut packages))
+            .collect();
         let named: BTreeMap<_, _> = variants
             .iter()
             .map(|variant| (variant.id.as_str(), variant))
@@ -664,9 +729,6 @@ impl Library {
             .iter()
             .map(|deployment| (deployment.path.as_path(), deployment))
             .collect();
-        // Cache digests by target so a directory shared by several tools is
-        // hashed once per snapshot.
-        let mut digests = BTreeMap::new();
         let mut deletion_issues = BTreeMap::new();
         for source in &scan.installations {
             let stamp = identity(&source.path).unwrap_or_default();
@@ -683,13 +745,10 @@ impl Library {
             let owned_by = deployment.map(|deployment| deployment.variant.clone());
             let mut issue = source.warning.clone();
             let digest = source.target.as_ref().and_then(|target| {
-                match digests.entry(target.clone()).or_insert_with(|| {
-                    package::revision(target, source.shape)
-                        .map_err(|error| Text::from_error(&error))
-                }) {
-                    Ok(digest) => Some(*digest),
+                match packages.revision(target, source.shape) {
+                    Ok(digest) => Some(digest),
                     Err(error) => {
-                        issue = Some(error.clone());
+                        issue = Some(error);
                         None
                     }
                 }
@@ -757,40 +816,67 @@ impl Library {
         })
     }
 
-    /// Lists all visible variants, newest first and excluding tombstones.
-    fn variants(&self) -> Result<Vec<Variant>> {
-        let mut query = self.db.prepare(
-            "SELECT id, name, origin FROM variants
-                      WHERE id NOT IN (SELECT id FROM deleted_variants) ORDER BY rowid",
-        )?;
-        let variants = query
-            .query_map([], |row| {
-                let id: String = row.get(0)?;
-                let name: String = row.get(1)?;
-                let origin = journal::path(row.get(2)?);
-                Ok((id, name, origin))
+    /// Lists visible records in insertion order, optionally for a single skill.
+    fn variant_records(&self, name: Option<&str>) -> Result<Vec<VariantRecord>> {
+        let sql = match name {
+            Some(_) => {
+                "SELECT id, name, origin FROM variants
+                        WHERE name = ? AND id NOT IN (SELECT id FROM deleted_variants)
+                        ORDER BY rowid"
+            }
+            None => {
+                "SELECT id, name, origin FROM variants
+                     WHERE id NOT IN (SELECT id FROM deleted_variants) ORDER BY rowid"
+            }
+        };
+        let mut query = self.db.prepare(sql)?;
+        Ok(query
+            .query_map(rusqlite::params_from_iter(name), |row| {
+                Ok(VariantRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    origin: journal::path(row.get(2)?),
+                })
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(variants
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn variants(&self, name: Option<&str>) -> Result<Vec<Variant>> {
+        let mut packages = PackageInspection::default();
+        Ok(self
+            .variant_records(name)?
             .into_iter()
-            .map(|(id, name, origin)| self.variant(id, name, origin))
+            .map(|record| self.inspect_variant(record, &mut packages))
             .collect())
+    }
+
+    fn variant(&self, id: String, name: String, origin: PathBuf) -> Variant {
+        self.inspect_variant(
+            VariantRecord { id, name, origin },
+            &mut PackageInspection::default(),
+        )
     }
 
     /// Builds a variant view, hashing the package and parsing the document.
     /// Unreadable contents become `None` fields rather than errors, so the UI
     /// can still show and delete a damaged variant.
-    fn variant(&self, id: String, name: String, origin: PathBuf) -> Variant {
+    fn inspect_variant(
+        &self,
+        VariantRecord { id, name, origin }: VariantRecord,
+        packages: &mut PackageInspection<'_>,
+    ) -> Variant {
         let pack = self.variant_folder(&id, &name);
         let document = pack.join(SKILL_FILE);
         let contents = document
             .canonicalize()
             .ok()
             .filter(|actual| actual.starts_with(&pack))
-            .and_then(|actual| read(&actual).ok());
+            .and_then(|actual| {
+                package::document_summary(&actual, packages.files.as_deref_mut()).ok()
+            });
         let document_revision = contents.as_ref().map(|document| document.revision);
         let description = contents
-            .and_then(|document| package::parse_metadata(&document.text).ok())
+            .and_then(|document| document.metadata.ok())
             .map(|metadata| metadata.description)
             .unwrap_or_default();
         Variant {
@@ -799,7 +885,7 @@ impl Library {
             origin,
             document,
             description,
-            digest: package::revision(&pack, Shape::Directory).ok(),
+            digest: packages.revision(&pack, Shape::Directory).ok(),
             document_revision,
         }
     }

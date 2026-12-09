@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Result, bail};
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 
-use crate::package::{SKILL_FILE, parse_metadata, read_document, valid_name};
+use crate::package::{FileCache, Metadata, SKILL_FILE, document_summary, valid_name};
 
 /// Filesystem locations and the executable search path used to discover
 /// tools. `under` builds a self-contained environment for tests; `current`
@@ -109,7 +109,7 @@ pub struct Harness {
 }
 
 /// Whether an installation is a directory package or a single Markdown file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Shape {
     /// A directory containing `SKILL.md`.
     Directory,
@@ -392,7 +392,11 @@ fn definitions(environment: &Environment) -> Vec<Definition> {
 /// Hidden invariants: a root blocked by a scan problem is reported but not
 /// walked; the Claude reserved-directory flag is set after all roots merge, so
 /// a custom root that canonicalizes to the built-in path inherits it.
-pub(crate) fn scan(environment: &Environment, custom_roots: &[CustomRoot]) -> Scan {
+pub(crate) fn scan(
+    environment: &Environment,
+    custom_roots: &[CustomRoot],
+    mut files: Option<&mut FileCache>,
+) -> Scan {
     let mut result = Scan::default();
     let mut roots = BTreeMap::new();
     let mut harnesses = BTreeMap::new();
@@ -478,6 +482,7 @@ pub(crate) fn scan(environment: &Environment, custom_roots: &[CustomRoot]) -> Sc
                     depth,
                     data: &data,
                     result: &mut result,
+                    files: files.as_deref_mut(),
                 };
                 walk.directory(&root.path, 1, &mut BTreeSet::new());
             }
@@ -579,6 +584,7 @@ struct Walk<'a> {
     depth: usize,
     data: &'a Path,
     result: &'a mut Scan,
+    files: Option<&'a mut FileCache>,
 }
 
 impl Walk<'_> {
@@ -723,17 +729,20 @@ impl Walk<'_> {
         let safe_document = document.canonicalize().ok().filter(|actual| {
             actual.is_file() && (shape == Shape::File || actual.starts_with(&target))
         });
-        let text = safe_document
+        let summary = safe_document
             .ok_or_else(|| {
                 Text::new(
                     "The skill document is outside its skill folder or cannot be read",
                     "技能文档不在技能目录内，或无法读取",
                 )
-                .into()
             })
-            .and_then(|document| read_document(&document));
-        let document_revision = text.as_ref().ok().map(|text| blake3::hash(text.as_bytes()));
-        let (name, description, warning) = self.metadata(text, fallback);
+            .and_then(|document| {
+                document_summary(&document, self.files.as_deref_mut())
+                    .map_err(|error| Text::from_error(&error))
+            });
+        let document_revision = summary.as_ref().ok().map(|summary| summary.revision);
+        let (name, description, warning) =
+            self.metadata(summary.and_then(|summary| summary.metadata), fallback);
         self.result.installations.push(Installation {
             name,
             description,
@@ -751,8 +760,12 @@ impl Walk<'_> {
     /// Derives display metadata, falling back to the folder name with a
     /// warning when the front matter is missing, invalid, or disagrees with
     /// the folder name.
-    fn metadata(&self, text: Result<String>, fallback: &str) -> (String, String, Option<Text>) {
-        match text.and_then(|text| parse_metadata(&text)) {
+    fn metadata(
+        &self,
+        metadata: std::result::Result<Metadata, Text>,
+        fallback: &str,
+    ) -> (String, String, Option<Text>) {
+        match metadata {
             Ok(metadata) if valid_name(&metadata.name) => {
                 let warning = (metadata.name != fallback).then(|| {
                     Text::new(
@@ -767,11 +780,7 @@ impl Walk<'_> {
                 String::new(),
                 Some(Text::new("The skill name is invalid", "技能名称需要修正")),
             ),
-            Err(error) => (
-                fallback.to_owned(),
-                String::new(),
-                Some(Text::from_error(&error)),
-            ),
+            Err(error) => (fallback.to_owned(), String::new(), Some(error)),
         }
     }
 

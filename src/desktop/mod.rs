@@ -32,7 +32,7 @@ use skilldock::{
     i18n::{Language, LocalizedText as Text},
     library::{
         Appearance, Choice, DeletePlan, DeleteTarget, Entry, Library, LinkPlan, MigrationProgress,
-        Report, SkillGroup, Snapshot,
+        Report, SkillGroup, Snapshot, SnapshotCache,
     },
 };
 
@@ -46,6 +46,7 @@ const LIBRARY_WAIT: Duration = Duration::from_secs(10);
 /// Holds the desktop window lock without keeping the library locked between jobs.
 struct DesktopLibrary {
     environment: Environment,
+    scan_cache: SnapshotCache,
     _window_lock: File,
 }
 
@@ -61,6 +62,7 @@ impl DesktopLibrary {
         match window_lock.try_lock() {
             Ok(()) => Ok(Self {
                 environment,
+                scan_cache: SnapshotCache::default(),
                 _window_lock: window_lock,
             }),
             Err(TryLockError::WouldBlock) => anyhow::bail!(Text::new(
@@ -337,14 +339,19 @@ impl Desktop {
                 let engine = scan_engine.clone();
                 let result = executor
                     .spawn(async move {
-                        let engine = engine.try_lock().ok()?;
-                        let session = engine.as_ref()?;
+                        let mut engine = engine.try_lock().ok()?;
+                        let session = engine.as_mut()?;
                         match Library::try_open(session.environment.clone()) {
-                            Ok(Some(library)) => Some(library.snapshot().map(|snapshot| {
-                                let member_stale = member
-                                    .is_some_and(|member| member.is_stale(&library, &snapshot));
-                                (snapshot, member_stale)
-                            })),
+                            Ok(Some(library)) => {
+                                Some(library.background_snapshot(&mut session.scan_cache).map(
+                                    |snapshot| {
+                                        let member_stale = member.is_some_and(|member| {
+                                            member.is_stale(&library, &snapshot)
+                                        });
+                                        (snapshot, member_stale)
+                                    },
+                                ))
+                            }
                             Ok(None) => None,
                             Err(error) => Some(Err(error)),
                         }
@@ -426,10 +433,15 @@ impl Desktop {
         job: impl FnOnce(&mut Library) -> Result<T> + Send + 'static,
         done: impl FnOnce(&mut Desktop, T, &mut Window, &mut Context<Desktop>) + 'static,
     ) {
-        self.work_result(window, cx, job, |this, result, window, cx| match result {
-            Ok(value) => done(this, value, window, cx),
-            Err(error) => this.notice = Some((Text::from_error(&error), true)),
-        });
+        self.work_result(
+            window,
+            cx,
+            move |library, _| job(library),
+            |this, result, window, cx| match result {
+                Ok(value) => done(this, value, window, cx),
+                Err(error) => this.notice = Some((Text::from_error(&error), true)),
+            },
+        );
     }
 
     /// Lets a caller render a job failure in its own pane, including library-open timeouts.
@@ -437,7 +449,7 @@ impl Desktop {
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
-        job: impl FnOnce(&mut Library) -> Result<T> + Send + 'static,
+        job: impl FnOnce(&mut Library, &mut SnapshotCache) -> Result<T> + Send + 'static,
         done: impl FnOnce(&mut Desktop, Result<T>, &mut Window, &mut Context<Desktop>) + 'static,
     ) {
         if self.busy {
@@ -455,15 +467,16 @@ impl Desktop {
                     "资料库处理线程已停止"
                 ))
             })?;
-            let mut library = if let Some(session) = engine.as_ref() {
-                Library::open_wait(session.environment.clone(), LIBRARY_WAIT)?
+            let (mut library, session) = if let Some(session) = engine.as_mut() {
+                let library = Library::open_wait(session.environment.clone(), LIBRARY_WAIT)?;
+                (library, session)
             } else {
                 let environment = Environment::current()?;
                 let library = Library::open_wait(environment.clone(), LIBRARY_WAIT)?;
-                *engine = Some(DesktopLibrary::open(environment, &library)?);
-                library
+                let session = DesktopLibrary::open(environment, &library)?;
+                (library, engine.insert(session))
             };
-            job(&mut library)
+            job(&mut library, &mut session.scan_cache)
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
@@ -485,10 +498,11 @@ impl Desktop {
     /// only recorded; the panel is rebuilt afterward so it keeps the current
     /// user selections.
     fn refresh(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.work(
+        self.work_result(
             window,
             cx,
-            |library| {
+            |library, cache| {
+                *cache = SnapshotCache::default();
                 let mut snapshot = library.snapshot()?;
                 if snapshot.first_run && snapshot.pending_migration_count() == 0 {
                     library.finish_first_run()?;
@@ -501,7 +515,14 @@ impl Desktop {
                     snapshot,
                 ))
             },
-            |this, (data, appearance, language, snapshot), window, cx| {
+            |this, result, window, cx| {
+                let (data, appearance, language, snapshot) = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        this.notice = Some((Text::from_error(&error), true));
+                        return;
+                    }
+                };
                 this.data = data;
                 if let Some(language) = language {
                     this.apply_language(language, window, cx);
