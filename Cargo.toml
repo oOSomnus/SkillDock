@@ -38,6 +38,7 @@ pulldown-cmark-to-cmark = { version = "23", optional = true }
 resvg = { version = "0.45", default-features = false, features = ["system-fonts", "text"], optional = true }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }

@@ -13,7 +13,7 @@ sudo apt install build-essential pkg-config libfontconfig1-dev libfreetype-dev \
 cargo run --locked
 ```
 
-Choose System, Bright, Day, Dusk, or Night in the toolbar. System uses Day or Dusk to match the desktop appearance. SkillDock saves the palette and interface language between launches. The language button switches between English and Simplified Chinese. See the [OpenBridge implementation and verification notes](docs/openbridge.md).
+Choose System, Bright, Day, Dusk, or Night in the settings page. System uses Day or Dusk to match the desktop appearance. SkillDock saves the palette and interface language between launches. The language buttons in settings switch between English and Simplified Chinese. See the [OpenBridge implementation and verification notes](docs/openbridge.md).
 
 ## Use the command line
 
@@ -45,7 +45,7 @@ You can leave SkillDock open during CLI operations. New versions appear on the n
 1. **Review the first scan.** Confirm the migration to copy selected packages into the library and replace their original entries with links. The preview leaves same-name skills with different contents in place. Open their sources and versions to compare them, keep separate versions, or select one version for the chosen locations.
 2. **Read or edit a skill.** Use the file tree in the detail pane to browse the selected source or version. Preview Markdown, text, and supported images. Choose **Open in system app** for other attachments or files over 8 MiB. To edit a text file in a library version, select it and choose **Edit** when enabled. Aliases to non-primary files are read-only. Press `Ctrl+S` to save. Tools linked to that version read the updated copy.
 3. **Enable or disable a skill.** Open the deployment panel to change one tool or all detected targets. Disabling removes SkillDock's links and keeps the library copy. Before changing a shared directory, review the list of tools that read it. A tool may need a refresh or a new session to pick up the change.
-4. **Add directories or restore originals.** Register another user-level skills directory from the toolbar. To undo a migration, open the migration history from the tools and directories panel. If another file occupies the original path, SkillDock keeps the backup and reports the conflict.
+4. **Add directories or restore originals.** Register another user-level skills directory in the settings page. To undo a migration, open the migration history from the tools and directories section of settings. If another file occupies the original path, SkillDock keeps the backup and reports the conflict.
 5. **Migrate newly discovered skills.** SkillDock scans your directories every 15 seconds while the window is open. Choose **Rescan** or press `Ctrl+R` to scan immediately. When the status bar shows **Pending migration**, open it to review and confirm your selections.
 6. **Delete a skill.** Open **Sources & versions** and choose **Delete** beside the version or installation you want to remove. Deleting a library version also removes its managed links. Migration history retains the original backups.
 7. **Select multiple skills.** Choose **Select** in the sidebar, then click anywhere in a skill row or use **Space** while the row has focus. The selection count includes skills hidden by the current search.

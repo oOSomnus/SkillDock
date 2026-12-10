@@ -358,9 +358,16 @@ pub struct Document {
 }
 
 impl Document {
-    /// Returns the Markdown body without the YAML front matter.
-    pub fn body(&self) -> &str {
-        package::document_parts(&self.text).map_or(self.text.as_str(), |(_, body)| body)
+    /// Splits an optional YAML front matter from the Markdown body.
+    ///
+    /// The front matter is returned only when it is a YAML mapping within the
+    /// front-matter budget. Anything else is previewed verbatim as Markdown so
+    /// no text is lost and aliases are never expanded.
+    pub fn markdown_parts(&self) -> (Option<&str>, &str) {
+        let Some((frontmatter, body)) = package::frontmatter_parts(&self.text) else {
+            return (None, self.text.as_str());
+        };
+        (Some(frontmatter), body)
     }
 }
 

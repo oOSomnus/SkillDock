@@ -148,10 +148,15 @@ enum Panel {
     Detail,
     /// Migration preview.
     Migration(Migration),
-    /// Tools and folders overview.
-    Targets,
-    /// Add-folder form; the stored path comes from the folder picker.
-    AddRoot(Option<PathBuf>),
+    /// Appearance, language, and skill folder settings.
+    Settings,
+    /// Add-folder form; the picked path comes from the folder picker.
+    AddRoot {
+        /// Folder chosen in the picker, if any.
+        picked_path: Option<PathBuf>,
+        /// Whether Back returns to settings instead of the detail view.
+        back_to_settings: bool,
+    },
     /// Link change confirmation; `bulk` marks a multi-skill operation.
     Link {
         /// Changes to confirm.
@@ -877,7 +882,7 @@ impl Desktop {
             return;
         }
         let returning = matches!(panel, Panel::Detail);
-        if matches!(panel, Panel::AddRoot(_)) {
+        if matches!(panel, Panel::AddRoot { .. }) {
             self.add_folder_visit += 1;
         }
         self.panel = panel;
@@ -1263,7 +1268,7 @@ impl Desktop {
     /// Visit counters discard a result that arrives after the form was
     /// reopened or closed; picker errors fall back to manual path entry.
     fn choose_folder(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.folder_picker_visit.is_some() || !matches!(self.panel, Panel::AddRoot(_)) {
+        if self.folder_picker_visit.is_some() || !matches!(self.panel, Panel::AddRoot { .. }) {
             return;
         }
         let visit = self.add_folder_visit;
@@ -1288,7 +1293,7 @@ impl Desktop {
                     }
                     this.folder_picker_visit = None;
                     cx.notify();
-                    if this.add_folder_visit != visit || !matches!(this.panel, Panel::AddRoot(_)) {
+                    if this.add_folder_visit != visit || !matches!(this.panel, Panel::AddRoot { .. }) {
                         return;
                     }
                     match result {
@@ -1297,7 +1302,9 @@ impl Desktop {
                                 this.path_field.update(cx, |field, cx| {
                                     field.set_value(path.to_string_lossy().into_owned(), window, cx)
                                 });
-                                this.panel = Panel::AddRoot(Some(path));
+                                if let Panel::AddRoot { picked_path, .. } = &mut this.panel {
+                                    *picked_path = Some(path);
+                                }
                             }
                         }
                         Err(error) => this.notice = Some((Text::plain(error.to_string()), true)),
@@ -1327,9 +1334,10 @@ impl Desktop {
         let name = self.harness_field.read(cx).value().trim().to_owned();
         let entered = self.path_field.read(cx).value();
         let path = match &self.panel {
-            Panel::AddRoot(Some(path)) if path.to_string_lossy() == entered.as_ref() => {
-                path.clone()
-            }
+            Panel::AddRoot {
+                picked_path: Some(path),
+                ..
+            } if path.to_string_lossy() == entered.as_ref() => path.clone(),
             _ => PathBuf::from(entered.trim()),
         };
         self.work(
@@ -1341,7 +1349,7 @@ impl Desktop {
             },
             |this, snapshot, _, _| {
                 this.receive_snapshot(snapshot);
-                this.panel = Panel::Targets;
+                this.panel = Panel::Settings;
                 this.notice = Some((
                     Text::new("Directory added and scanned.", "目录已添加并完成扫描。"),
                     false,

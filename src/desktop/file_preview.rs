@@ -20,7 +20,11 @@ use super::preview::Preview;
 const IMAGE_DIMENSION_LIMIT: u32 = 4096;
 
 pub(super) enum FilePreview {
-    Markdown(Preview),
+    Markdown {
+        /// Raw YAML front matter, shown on demand.
+        frontmatter: Option<SharedString>,
+        body: Preview,
+    },
     Text(SharedString),
     Image(Arc<RenderImage>),
     ImageError,
@@ -51,12 +55,11 @@ impl LoadedFile {
                     || extension.eq_ignore_ascii_case("md")
                     || extension.eq_ignore_ascii_case("markdown")
                 {
-                    let markdown = if file.primary {
-                        document.body()
-                    } else {
-                        &document.text
-                    };
-                    FilePreview::Markdown(Preview::new(markdown))
+                    let (frontmatter, body) = document.markdown_parts();
+                    FilePreview::Markdown {
+                        frontmatter: frontmatter.map(SharedString::new),
+                        body: Preview::new(body),
+                    }
                 } else {
                     FilePreview::Text(document.text.clone().into())
                 };
@@ -172,5 +175,44 @@ mod tests {
                 FilePreview::ImageError
             ));
         }
+    }
+
+    fn markdown_file(text: &str, primary: bool) -> PackageFile {
+        PackageFile {
+            contents: PackageContents::Text(Document {
+                text: text.to_owned(),
+                revision: blake3::hash(text.as_bytes()),
+            }),
+            size: text.len() as u64,
+            primary,
+            editable: true,
+        }
+    }
+
+    /// Primary and companion Markdown files both keep their YAML for display
+    /// while the editor still receives the complete text.
+    #[test]
+    fn markdown_previews_split_front_matter_for_every_markdown_file() {
+        let text = "---\ntitle: Note\ntags:\n  - one\n---\n# Body\n";
+        for (path, primary) in [("SKILL.md", true), ("notes.MARKDOWN", false)] {
+            let loaded = LoadedFile::new(Path::new(path), markdown_file(text, primary));
+            let FilePreview::Markdown { frontmatter, .. } = &loaded.preview else {
+                panic!("missing Markdown preview for {path}")
+            };
+            assert_eq!(
+                frontmatter.as_ref().map(SharedString::as_str),
+                Some("title: Note\ntags:\n  - one\n"),
+                "{path}"
+            );
+            assert_eq!(loaded.document.expect("document").text, text);
+        }
+        let loaded = LoadedFile::new(Path::new("notes.md"), markdown_file("# Body\n", false));
+        assert!(matches!(
+            loaded.preview,
+            FilePreview::Markdown {
+                frontmatter: None,
+                ..
+            }
+        ));
     }
 }

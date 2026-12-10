@@ -35,6 +35,8 @@ pub(super) struct FileBrowser {
     pub listing_error: Option<Text>,
     pub active: Option<FileRead>,
     pub hidden: bool,
+    /// Whether the YAML front matter is expanded.
+    pub frontmatter_open: bool,
     pub scroll: ScrollHandle,
     pub reading_scroll: ScrollHandle,
     retired_image: Option<Arc<RenderImage>>,
@@ -53,7 +55,7 @@ impl FileBrowser {
             self.selected = None;
             self.expanded.clear();
             self.scroll.set_offset(point(px(0.), px(0.)));
-            self.reset_reading_scroll();
+            self.reset_reading_view();
         }
     }
 
@@ -65,7 +67,8 @@ impl FileBrowser {
         }
     }
 
-    fn reset_reading_scroll(&self) {
+    fn reset_reading_view(&mut self) {
+        self.frontmatter_open = false;
         self.reading_scroll.set_offset(point(px(0.), px(0.)));
     }
 
@@ -265,7 +268,7 @@ impl Desktop {
             file
         });
         if previous != self.files.selected {
-            self.files.reset_reading_scroll();
+            self.files.reset_reading_view();
             if previous.is_some() {
                 self.notice = Some((
                     Text::new(
@@ -310,7 +313,7 @@ impl Desktop {
         let issue = item.issue.clone();
         self.files.selected = Some(path.clone());
         self.files.clear_active();
-        self.files.reset_reading_scroll();
+        self.files.reset_reading_view();
         self.work_result(
             window,
             cx,

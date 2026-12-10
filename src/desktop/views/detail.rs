@@ -57,7 +57,14 @@ impl Desktop {
                     view.child(
                         primary("empty-add", language.text("Add folder", "添加目录"), false)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_panel(Panel::AddRoot(None), window, cx)
+                                this.open_panel(
+                                    Panel::AddRoot {
+                                        picked_path: None,
+                                        back_to_settings: false,
+                                    },
+                                    window,
+                                    cx,
+                                )
                             })),
                     )
                 });

@@ -4,7 +4,7 @@ SkillDock uses [OpenBridge 2.0.0](https://github.com/Ocean-Industries-Concept-La
 
 | SkillDock | OpenBridge reference | What to verify |
 | --- | --- | --- |
-| Toolbar, palette controls, and status area | Top bar, flat and raised buttons, global surface | Global actions remain reachable as the window narrows. Status and errors have readable labels. |
+| Toolbar, settings page, and status area | Top bar, flat and raised buttons, global surface | Global actions remain reachable as the window narrows. Status and errors have readable labels. |
 | Skill library and migration source lists | Navigation item and checkbox item | Click the indicator, title, or unused space to toggle once. Tab to a row and press Space to toggle. The version action in a migration row operates independently. |
 | Skill details and Markdown | Tab row, section typography, background and divider roles | Tab enters the active tab. Left and Right move within the tabs and Enter or Space opens a tab. Readers can navigate the Markdown headings and text. |
 | Package file tree | Navigation item, selection and focus roles | Arrow keys move through files and expand or collapse folders. Enter or Space opens a file or toggles a folder. |

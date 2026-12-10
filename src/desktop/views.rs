@@ -20,7 +20,7 @@ use gpui_component::{
 use skilldock::{
     discovery::Diagnostic,
     i18n::Language,
-    library::{Appearance, SkillGroup},
+    library::SkillGroup,
 };
 
 use super::{
@@ -114,8 +114,7 @@ impl Render for Desktop {
 }
 
 impl Desktop {
-    /// Title bar with the logo, appearance switch, language toggle, rescan,
-    /// tools, and add-folder actions.
+    /// Title bar with the logo, rescan, and settings.
     fn header(&self, cx: &Context<Self>) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
@@ -150,82 +149,19 @@ impl Desktop {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(self.appearance_switch(cx))
-                    .child(
-                        control("language", language.text("中文", "English"))
-                            .outline()
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let next = match language {
-                                    Language::English => Language::Chinese,
-                                    Language::Chinese => Language::English,
-                                };
-                                this.choose_language(next, window, cx);
-                            })),
-                    )
                     .child(
                         control("scan", language.text("Rescan", "重新扫描"))
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
                     )
                     .child(
-                        control("targets", language.text("Tools & folders", "工具与目录"))
+                        control("settings", language.text("Settings", "设置"))
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_panel(Panel::Targets, window, cx)
-                            })),
-                    )
-                    .child(
-                        primary("add", language.text("Add folder", "添加目录"), self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_panel(Panel::AddRoot(None), window, cx)
+                                this.open_panel(Panel::Settings, window, cx)
                             })),
                     ),
             )
-    }
-
-    /// OpenBridge palettes plus a system-following mode.
-    fn appearance_switch(&self, cx: &Context<Self>) -> Div {
-        let language = self.language;
-        div().flex().items_center().gap_0().children(
-            [
-                (
-                    Appearance::System,
-                    "appearance-system",
-                    language.text("System", "跟随系统"),
-                ),
-                (
-                    Appearance::Bright,
-                    "appearance-bright",
-                    language.text("Bright", "明亮"),
-                ),
-                (
-                    Appearance::Light,
-                    "appearance-light",
-                    language.text("Day", "日间"),
-                ),
-                (
-                    Appearance::Dark,
-                    "appearance-dark",
-                    language.text("Dusk", "黄昏"),
-                ),
-                (
-                    Appearance::Night,
-                    "appearance-night",
-                    language.text("Night", "夜间"),
-                ),
-            ]
-            .into_iter()
-            .map(|(mode, id, label)| {
-                let selected = self.appearance == mode;
-                control(id, label)
-                    .disabled(self.busy)
-                    .selected(selected)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose_appearance(mode, window, cx)
-                    }))
-            }),
-        )
     }
 
     /// Search field, filter picker, bulk controls, and the filtered skill
@@ -593,8 +529,10 @@ impl Desktop {
         match &self.panel {
             Panel::Detail => self.detail(window, cx).into_any_element(),
             Panel::Migration(plan) => self.migration(plan, cx).into_any_element(),
-            Panel::Targets => self.targets(cx).into_any_element(),
-            Panel::AddRoot(_) => self.add_root_view(cx).into_any_element(),
+            Panel::Settings => self.settings(cx).into_any_element(),
+            Panel::AddRoot {
+                back_to_settings, ..
+            } => self.add_root_view(cx, *back_to_settings).into_any_element(),
             Panel::Link { plan, bulk } => self
                 .link_preview(plan, bulk.as_ref(), cx)
                 .into_any_element(),
