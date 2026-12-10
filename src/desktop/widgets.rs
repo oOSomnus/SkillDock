@@ -279,7 +279,7 @@ impl RenderOnce for Button {
             .border_1()
             .border_color(border.map_or_else(transparent_black, color))
             .bg(background.map_or_else(transparent_black, color))
-            .text_size(px(BODY))
+            .text_size(font_rem(BODY))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(color(ink))
             .when(self.row, |target| target.h_full())

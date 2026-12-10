@@ -209,7 +209,7 @@ impl Desktop {
                     )
                     .children(description.map(|description| {
                         subtle(palette, description)
-                            .max_h(px(44.))
+                            .max_h(font_rem(44.))
                             .overflow_hidden()
                     }))
                     .children(selected_source.map(|item| subtle(palette, item)))

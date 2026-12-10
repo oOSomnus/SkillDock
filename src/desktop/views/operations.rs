@@ -8,7 +8,7 @@ use gpui::{StatefulInteractiveElement, prelude::FluentBuilder};
 use gpui_component::{Selectable, progress::Progress};
 use skilldock::{
     i18n::Language,
-    library::{Appearance, Choice, DeletePlan, LinkPlan, MigrationProgress, SkillGroup},
+    library::{Appearance, Choice, DeletePlan, FontSize, LinkPlan, MigrationProgress, SkillGroup},
 };
 
 use super::{
@@ -236,7 +236,7 @@ impl Desktop {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .text_size(px(12.))
+                    .text_size(font_rem(12.))
                     .text_color(color(palette.muted))
                     .child(div().min_w_0().truncate().child(phase))
                     .when_some(count, |row, count| {
@@ -350,6 +350,14 @@ impl Desktop {
                         .gap_2()
                         .child(section_text(language.text("Appearance", "外观")))
                         .child(self.appearance_switch(cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(section_text(language.text("Font size", "字体大小")))
+                        .child(self.font_size_switch(cx)),
                 )
                 .child(
                     div()
@@ -527,6 +535,40 @@ impl Desktop {
                     .selected(self.appearance == mode)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose_appearance(mode, window, cx)
+                    }))
+            }),
+        )
+    }
+
+    /// Three interface sizes; Default restores the 16 px baseline.
+    fn font_size_switch(&self, cx: &Context<Self>) -> Div {
+        let language = self.language;
+        div().flex().flex_wrap().items_center().gap_1().children(
+            [
+                (
+                    FontSize::Small,
+                    "font-size-small",
+                    language.text("Small", "小"),
+                ),
+                (
+                    FontSize::Default,
+                    "font-size-default",
+                    language.text("Default", "默认"),
+                ),
+                (
+                    FontSize::Large,
+                    "font-size-large",
+                    language.text("Large", "大"),
+                ),
+            ]
+            .into_iter()
+            .map(|(size, id, label)| {
+                control(id, label)
+                    .outline()
+                    .disabled(self.busy)
+                    .selected(self.font_size == size)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_font_size(size, window, cx)
                     }))
             }),
         )

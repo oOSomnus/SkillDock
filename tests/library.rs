@@ -12,7 +12,7 @@ use skilldock::{
     discovery::Environment,
     i18n::Language,
     library::{
-        Appearance, Choice, DeleteTarget, Library, MigrationProgress, PackageContents,
+        Appearance, Choice, DeleteTarget, FontSize, Library, MigrationProgress, PackageContents,
         PackageItemKind, PackageSource, SkillGroup, Snapshot,
     },
 };
@@ -1608,6 +1608,27 @@ fn language_defaults_to_system_and_persists_changes() -> Result<()> {
     drop(library);
 
     assert_eq!(fixture.open()?.language()?, Some(Language::English));
+    Ok(())
+}
+
+/// Font size defaults to 16 px, persists changes, and ignores unknown values.
+#[test]
+fn font_size_defaults_and_persists_changes() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let database = {
+        let library = fixture.open()?;
+        assert_eq!(library.font_size()?, FontSize::Default);
+        library.data_dir().join("library.sqlite3")
+    };
+    for size in [FontSize::Small, FontSize::Large, FontSize::Default] {
+        fixture.open()?.set_font_size(size)?;
+        assert_eq!(fixture.open()?.font_size()?, size);
+    }
+    rusqlite::Connection::open(&database)?.execute(
+        "UPDATE settings SET value = 'unknown' WHERE name = 'font_size'",
+        [],
+    )?;
+    assert_eq!(fixture.open()?.font_size()?, FontSize::Default);
     Ok(())
 }
 

@@ -429,6 +429,29 @@ pub enum Appearance {
     Night,
 }
 
+/// Persisted interface font size.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FontSize {
+    /// 14 px body text.
+    Small,
+    /// 16 px body text.
+    #[default]
+    Default,
+    /// 20 px body text.
+    Large,
+}
+
+impl FontSize {
+    /// Returns the body text size in logical pixels.
+    pub fn pixels(self) -> u8 {
+        match self {
+            Self::Small => 14,
+            Self::Default => 16,
+            Self::Large => 20,
+        }
+    }
+}
+
 /// An open library.
 ///
 /// The exclusive file lock prevents two app instances from mutating the same
@@ -578,6 +601,37 @@ impl Library {
         self.db.execute(
             "INSERT INTO settings (name, value) VALUES ('language', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
             [language.key()],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the persisted font size, defaulting to 16 px.
+    pub fn font_size(&self) -> Result<FontSize> {
+        let value: Option<String> = self
+            .db
+            .query_row(
+                "SELECT value FROM settings WHERE name = 'font_size'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match value.as_deref() {
+            Some("small") => FontSize::Small,
+            Some("large") => FontSize::Large,
+            _ => FontSize::Default,
+        })
+    }
+
+    /// Persists the font size choice.
+    pub fn set_font_size(&self, font_size: FontSize) -> Result<()> {
+        let value = match font_size {
+            FontSize::Small => "small",
+            FontSize::Default => "default",
+            FontSize::Large => "large",
+        };
+        self.db.execute(
+            "INSERT INTO settings (name, value) VALUES ('font_size', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            [value],
         )?;
         Ok(())
     }
