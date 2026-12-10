@@ -138,18 +138,20 @@ fn summarize_document(file: impl Read, path: &Path) -> Result<DocumentSummary> {
 
 /// Splits the optional YAML front matter from the Markdown body.
 ///
-/// Returns `None` unless the first line is `---` and a later line closes it.
-/// A UTF-8 BOM and CRLF line endings are accepted; the delimiters themselves
-/// are not part of either returned slice.
+/// Returns `None` unless the first line is `---` and a later unindented line
+/// closes it with `---` or `...`. A UTF-8 BOM, CRLF line endings, spaces or
+/// tabs after a delimiter, and a closing line at the end of the file are
+/// accepted; the delimiters themselves are not part of either returned slice.
 pub(crate) fn document_parts(text: &str) -> Option<(&str, &str)> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let (marker, remainder) = text.split_once('\n')?;
-    if marker.trim_end_matches('\r') != "---" {
+    if marker.trim_end_matches(['\r', ' ', '\t']) != "---" {
         return None;
     }
     let mut offset = 0;
     for line in remainder.split_inclusive('\n') {
-        if line.trim_end_matches(['\r', '\n']) == "---" {
+        let closed = line.trim_end_matches(['\r', '\n', ' ', '\t']);
+        if closed == "---" || closed == "..." {
             return Some((&remainder[..offset], &remainder[offset + line.len()..]));
         }
         offset += line.len();
@@ -545,4 +547,64 @@ fn children(directory: &Path) -> Result<Vec<PathBuf>> {
 pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BOM, CRLF, padded delimiters, a folded description, a block scalar that
+    /// contains `---`, and a `...` closer.
+    const FULL_DOCUMENT: &str = "\u{feff}--- \t\r\nname: wide-preview\r\ndescription: >-\r\n  A folded\r\n  description.\r\nmetadata:\r\n  tags:\r\n    - one\r\n  example: |\r\n    ---\r\n... \r\n# Body\r\n";
+
+    /// Splits a document the way the desktop preview does.
+    fn split(text: &str) -> (Option<String>, String) {
+        let document = crate::library::Document {
+            text: text.to_owned(),
+            revision: blake3::hash(text.as_bytes()),
+        };
+        let (frontmatter, body) = document.markdown_parts();
+        (frontmatter.map(str::to_owned), body.to_owned())
+    }
+
+    #[test]
+    fn frontmatter_splits_bom_crlf_and_dot_closer() {
+        let (frontmatter, body) = document_parts(FULL_DOCUMENT).expect("front matter");
+        assert_eq!(
+            frontmatter,
+            "name: wide-preview\r\ndescription: >-\r\n  A folded\r\n  description.\r\nmetadata:\r\n  tags:\r\n    - one\r\n  example: |\r\n    ---\r\n"
+        );
+        assert_eq!(body, "# Body\r\n");
+        assert_eq!(
+            split(FULL_DOCUMENT),
+            (Some(frontmatter.to_owned()), body.to_owned())
+        );
+        let metadata = parse_metadata(FULL_DOCUMENT).expect("metadata");
+        assert_eq!(metadata.name, "wide-preview");
+        assert_eq!(metadata.description, "A folded description.");
+    }
+
+    #[test]
+    fn frontmatter_accepts_a_closing_marker_at_the_end_of_the_file() {
+        assert_eq!(
+            document_parts("---\nname: solo\n---"),
+            Some(("name: solo\n", ""))
+        );
+        assert_eq!(split("---\nname: solo\n---\n"), (Some("name: solo\n".into()), String::new()));
+    }
+
+    #[test]
+    fn frontmatter_falls_back_to_the_whole_document() {
+        for text in [
+            "---\nThis starts with a rule.\n\n---\n# Still visible\n",
+            "---\nname: open\n",
+            "---\ntags: [x\n---\n# bad\n",
+            "---\n---\n# empty\n",
+            "---\njust a scalar\n---\n# scalar\n",
+            "---\n- one\n- two\n---\n# sequence\n",
+            "Intro\n\n---\nname: x\n---\n",
+        ] {
+            assert_eq!(split(text), (None, text.to_owned()), "{text:?}");
+        }
+    }
 }

@@ -8,7 +8,7 @@ use gpui::{StatefulInteractiveElement, prelude::FluentBuilder};
 use gpui_component::{Selectable, progress::Progress};
 use skilldock::{
     i18n::Language,
-    library::{Choice, DeletePlan, LinkPlan, MigrationProgress, SkillGroup},
+    library::{Appearance, Choice, DeletePlan, LinkPlan, MigrationProgress, SkillGroup},
 };
 
 use super::{
@@ -329,49 +329,119 @@ impl Desktop {
         )
     }
 
-    /// Tools and folders page: migration shortcuts, known skill roots with
-    /// availability, and the library location.
+    /// Settings page: appearance, language, and registered skill folders.
     ///
     /// Roots are shown when they are usable, blocked, or read by a present
     /// tool; an absent tool's empty directory is omitted.
-    pub(super) fn targets(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn settings(&self, cx: &Context<Self>) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
         page(
             palette,
-            language.text("Tools & folders", "工具与目录"),
-            scroll("targets-scroll")
+            language.text("Settings", "设置"),
+            scroll("settings-scroll")
                 .flex()
                 .flex_col()
                 .gap_4()
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
+                        .flex_col()
                         .gap_2()
+                        .child(section_text(language.text("Appearance", "外观")))
+                        .child(self.appearance_switch(cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(section_text(language.text("Language", "语言")))
                         .child(
-                            control("batch", language.text("Preview migration", "预览迁移"))
-                                .outline()
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.review_pending(window, cx);
-                                })),
-                        )
-                        .child(
-                            control("history", language.text("Migration history", "迁移记录"))
-                                .outline()
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_panel(Panel::History, window, cx)
-                                })),
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    control("language-en", "English")
+                                        .outline()
+                                        .disabled(self.busy)
+                                        .selected(language == Language::English)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.choose_language(Language::English, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    control("language-zh", "简体中文")
+                                        .outline()
+                                        .disabled(self.busy)
+                                        .selected(language == Language::Chinese)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.choose_language(Language::Chinese, window, cx)
+                                        })),
+                                ),
                         ),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .child(section_text(language.text("Skills folders", "技能目录")))
+                        .gap_2()
+                        .child(section_text(language.text("Tools & folders", "工具与目录")))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    control(
+                                        "batch",
+                                        language.text("Preview migration", "预览迁移"),
+                                    )
+                                    .outline()
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.review_pending(window, cx);
+                                    })),
+                                )
+                                .child(
+                                    control(
+                                        "history",
+                                        language.text("Migration history", "迁移记录"),
+                                    )
+                                    .outline()
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_panel(Panel::History, window, cx)
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(section_text(language.text("Skills folders", "技能目录")))
+                                .child(
+                                    primary(
+                                        "add",
+                                        language.text("Add folder", "添加目录"),
+                                        self.busy,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_panel(
+                                            Panel::AddRoot {
+                                                picked_path: None,
+                                                back_to_settings: true,
+                                            },
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                                ),
+                        )
                         .children(
                             self.snapshot
                                 .scan
@@ -418,8 +488,52 @@ impl Desktop {
         )
     }
 
+    /// OpenBridge palettes plus a system-following mode.
+    fn appearance_switch(&self, cx: &Context<Self>) -> Div {
+        let language = self.language;
+        div().flex().flex_wrap().items_center().gap_1().children(
+            [
+                (
+                    Appearance::System,
+                    "appearance-system",
+                    language.text("System", "跟随系统"),
+                ),
+                (
+                    Appearance::Bright,
+                    "appearance-bright",
+                    language.text("Bright", "明亮"),
+                ),
+                (
+                    Appearance::Light,
+                    "appearance-light",
+                    language.text("Day", "日间"),
+                ),
+                (
+                    Appearance::Dark,
+                    "appearance-dark",
+                    language.text("Dusk", "黄昏"),
+                ),
+                (
+                    Appearance::Night,
+                    "appearance-night",
+                    language.text("Night", "夜间"),
+                ),
+            ]
+            .into_iter()
+            .map(|(mode, id, label)| {
+                control(id, label)
+                    .outline()
+                    .disabled(self.busy)
+                    .selected(self.appearance == mode)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_appearance(mode, window, cx)
+                    }))
+            }),
+        )
+    }
+
     /// Add-folder form: tool name, path input, and folder picker.
-    pub(super) fn add_root_view(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn add_root_view(&self, cx: &Context<Self>, back_to_settings: bool) -> Div {
         let language = self.language;
         let palette = Palette::current(cx);
         page(
@@ -482,7 +596,7 @@ impl Desktop {
                 .flex()
                 .justify_end()
                 .gap_2()
-                .child(self.back(cx, false))
+                .child(self.back(cx, back_to_settings))
                 .child(
                     primary(
                         "submit-root",
@@ -687,16 +801,16 @@ impl Desktop {
         )
     }
 
-    /// Back button; `targets` selects the tools page instead of the detail
-    /// view.
-    pub(super) fn back(&self, cx: &Context<Self>, targets: bool) -> Button {
+    /// Back button; `settings` selects the settings page instead of the
+    /// detail view.
+    pub(super) fn back(&self, cx: &Context<Self>, settings: bool) -> Button {
         let language = self.language;
         control("back", language.text("Back", "返回"))
             .disabled(self.busy)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_panel(
-                    if targets {
-                        Panel::Targets
+                    if settings {
+                        Panel::Settings
                     } else {
                         Panel::Detail
                     },

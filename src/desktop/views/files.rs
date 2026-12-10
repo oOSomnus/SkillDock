@@ -335,8 +335,58 @@ impl Desktop {
         let language = self.language;
         let content = match &self.files.active {
             Some(Ok(file)) => match &file.preview {
-                FilePreview::Markdown(preview) => {
-                    div().max_w(px(690.)).child(preview.render(window, cx))
+                FilePreview::Markdown { frontmatter, body } => {
+                    let open = self.files.frontmatter_open;
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .when_some(frontmatter.as_ref(), |column, yaml| {
+                            let toggle = if open {
+                                language.text("Hide YAML front matter", "隐藏 YAML 元数据")
+                            } else {
+                                language.text("Show YAML front matter", "显示 YAML 元数据")
+                            };
+                            column
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            control("front-matter", toggle)
+                                                .outline()
+                                                .selected(open)
+                                                .disabled(self.busy)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.files.frontmatter_open =
+                                                        !this.files.frontmatter_open;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when(open, |column| {
+                                    column.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .p_3()
+                                            .border_1()
+                                            .border_color(color(palette.line))
+                                            .bg(color(palette.sidebar))
+                                            .font_family(MONO)
+                                            .text_size(px(14.))
+                                            .line_height(px(22.))
+                                            .child(yaml.clone())
+                                            .child(accessibility::label(
+                                                Role::Label,
+                                                yaml.to_string(),
+                                            )),
+                                    )
+                                })
+                        })
+                        .child(body.render(window, cx))
                 }
                 FilePreview::Text(text) => div()
                     .font_family(MONO)
