@@ -263,7 +263,25 @@ impl Library {
         choice: Choice,
         finish_first_run: bool,
     ) -> Result<Report> {
-        self.migrate_with_progress(selections, choice, finish_first_run, |_| {})
+        self.migrate_inner(selections, choice, finish_first_run, None, |_| {})
+    }
+
+    /// Migrates with the digest the confirmation showed for an existing
+    /// variant, rejecting an external edit before any source is prepared.
+    pub fn migrate_checked(
+        &mut self,
+        selections: &[Entry],
+        choice: Choice,
+        finish_first_run: bool,
+        expected_chosen_digest: Option<blake3::Hash>,
+    ) -> Result<Report> {
+        self.migrate_inner(
+            selections,
+            choice,
+            finish_first_run,
+            expected_chosen_digest,
+            |_| {},
+        )
     }
 
     /// Migrates selections while reporting preparation and application
@@ -282,6 +300,17 @@ impl Library {
         selections: &[Entry],
         choice: Choice,
         finish_first_run: bool,
+        progress: impl FnMut(MigrationProgress),
+    ) -> Result<Report> {
+        self.migrate_inner(selections, choice, finish_first_run, None, progress)
+    }
+
+    fn migrate_inner(
+        &mut self,
+        selections: &[Entry],
+        choice: Choice,
+        finish_first_run: bool,
+        expected_chosen_digest: Option<blake3::Hash>,
         mut progress: impl FnMut(MigrationProgress),
     ) -> Result<Report> {
         let total = selections.len();
@@ -297,6 +326,15 @@ impl Library {
             Choice::UseEntry(entry) => Some(self.ensure_variant(&entry, &scan, &mut known)?),
             Choice::UseVariant(id) => Some(self.find_variant(&id)?),
         };
+        if let (Some(variant), Some(expected)) = (&selected, expected_chosen_digest) {
+            ensure!(
+                variant.digest == Some(expected),
+                Text::new(
+                    "The selected library version changed after the preview. Rescan and try again.",
+                    "选用的资料库版本在预览之后发生变化，请刷新"
+                )
+            );
+        }
 
         // Snapshot every selected source before changing a path that another source might link to.
         let mut prepared = Vec::new();

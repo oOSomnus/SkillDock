@@ -39,6 +39,8 @@ pub struct LinkChange {
     previous: Option<String>,
     /// Variant that should be linked after applying; `None` disables.
     next: Option<String>,
+    /// Digest this plan confirmed for `next`; apply rejects an external edit.
+    expected_digest: Option<blake3::Hash>,
     /// Shape of the existing or new link target.
     shape: Shape,
     /// Filesystem identity expected at apply time.
@@ -183,6 +185,15 @@ impl Library {
                     "资料库技能已损坏或无法读取"
                 )
             );
+            if let Some(expected) = change.expected_digest {
+                ensure!(
+                    next.digest == Some(expected),
+                    Text::new(
+                        "The library skill changed after the preview. Rescan and try again.",
+                        "资料库技能在预览之后发生变化，请刷新"
+                    )
+                );
+            }
             let deployments = self.deployments()?;
             if let Some(source) = same_name_sources(&next.name, &readers, scan.installations.iter())
                 .find(|source| {
@@ -457,12 +468,10 @@ impl Snapshot {
                             .iter()
                             .find(|root| root.path == entry.source.root)
                             .expect("source has a scanned skills directory");
-                        add_change(
-                            change_for_entry(group, entry, Some(variant_id.to_owned())),
-                            root,
-                            &mut plan,
-                            &mut changes,
-                        );
+                        let mut change =
+                            change_for_entry(group, entry, Some(variant_id.to_owned()));
+                        change.expected_digest = variant.digest;
+                        add_change(change, root, &mut plan, &mut changes);
                     }
                 }
                 continue;
@@ -504,6 +513,7 @@ impl Snapshot {
                             root: root.path.clone(),
                             previous: None,
                             next: Some(variant_id.to_owned()),
+                            expected_digest: variant.digest,
                             shape: Shape::Directory,
                             stamp: None,
                         },
@@ -688,6 +698,7 @@ fn change_for_entry(group: &SkillGroup, entry: &Entry, next: Option<String>) -> 
         root: entry.source.root.clone(),
         previous: entry.owned_by.clone(),
         next,
+        expected_digest: None,
         shape: entry.deployed_shape.unwrap_or(entry.source.shape),
         stamp: entry.stamp.clone(),
     }

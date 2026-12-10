@@ -1062,6 +1062,77 @@ fn apply_rejects_readers_added_after_preview() -> Result<()> {
     Ok(())
 }
 
+/// A library version edited after preview is not linked under the old digest.
+#[test]
+fn apply_rejects_a_variant_edited_after_preview() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.pack(".claude/skills", "review", "Original")?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let variant = library.import(&group(&snapshot, "review").entries[0])?;
+    let plan = library
+        .snapshot()?
+        .plan_links("review", &variant.id, &["Pi".into()], true);
+    assert_eq!(plan.changes.len(), 1);
+    fs::write(
+        &variant.document,
+        "---\nname: review\ndescription: Edited\n---\nEdited\n",
+    )?;
+    let report = library.apply_links(plan)?;
+    assert_eq!(report.changed, 0);
+    assert!(
+        report.notes[0]
+            .message
+            .get(Language::English)
+            .contains("changed after the preview")
+    );
+    assert!(!fixture.home.join(".pi/agent/skills/review").exists());
+    Ok(())
+}
+
+/// A chosen migration replacement edited after preview is rejected before the
+/// selected source is changed.
+#[test]
+fn migration_rejects_a_chosen_variant_edited_after_preview() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let source = fixture.pack(".claude/skills", "review", "Source")?;
+    let target = fixture.pack(".codex/skills", "review", "Target")?;
+    let mut library = fixture.open()?;
+    let snapshot = library.snapshot()?;
+    let chosen = library.import(
+        &group(&snapshot, "review")
+            .entries
+            .iter()
+            .find(|entry| entry.source.path == source)
+            .expect("source entry"),
+    )?;
+    let expected = chosen.digest.expect("readable chosen package");
+    fs::write(
+        &chosen.document,
+        "---\nname: review\ndescription: Edited\n---\nEdited\n",
+    )?;
+    let snapshot = library.snapshot()?;
+    let target_entry = group(&snapshot, "review")
+        .entries
+        .iter()
+        .find(|entry| entry.source.path == target)
+        .expect("target entry")
+        .clone();
+    assert!(
+        library
+            .migrate_checked(
+                std::slice::from_ref(&target_entry),
+                Choice::UseVariant(chosen.id),
+                false,
+                Some(expected),
+            )
+            .is_err()
+    );
+    assert!(!target.is_symlink());
+    assert!(target.join("SKILL.md").is_file());
+    Ok(())
+}
+
 /// Tool-specific link changes cover every version and recheck readers that
 /// depend on the changed path.
 #[test]

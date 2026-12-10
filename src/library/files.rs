@@ -11,6 +11,7 @@ use anyhow::{Result, ensure};
 
 use super::{Document, Entry, Library, Shape, Text, ensure_unchanged_document, journal, read};
 use crate::{
+    discovery::Installation,
     i18n::LocalizedContext,
     package::{self, DOCUMENT_LIMIT, SKILL_FILE},
 };
@@ -20,6 +21,8 @@ use crate::{
 pub enum PackageSource<'a> {
     Variant(&'a str),
     Entry(&'a Entry),
+    /// A source resolved directly from discovery, without a full snapshot.
+    Installation(&'a Installation),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,21 +152,24 @@ impl Library {
                 let (name, _) = self.variant_record(id)?;
                 Ok(Location::directory(self.variant_folder(id, &name)))
             }
-            PackageSource::Entry(entry) => {
-                let target = entry.source.target.clone().localized(Text::new(
-                    "Could not read the skill path",
-                    "技能路径无法读取",
-                ))?;
-                Ok(match entry.source.shape {
-                    Shape::Directory => Location::directory(target),
-                    Shape::File => Location {
-                        target,
-                        shape: Shape::File,
-                        primary: PathBuf::from(entry.source.path.file_name().unwrap_or_default()),
-                    },
-                })
-            }
+            PackageSource::Entry(entry) => Self::installation_location(&entry.source),
+            PackageSource::Installation(source) => Self::installation_location(source),
         }
+    }
+
+    fn installation_location(source: &Installation) -> Result<Location> {
+        let target = source.target.clone().localized(Text::new(
+            "Could not read the skill path",
+            "技能路径无法读取",
+        ))?;
+        Ok(match source.shape {
+            Shape::Directory => Location::directory(target),
+            Shape::File => Location {
+                target,
+                shape: Shape::File,
+                primary: PathBuf::from(source.path.file_name().unwrap_or_default()),
+            },
+        })
     }
 
     /// Lists the selected package without reading file contents or following directory links.
