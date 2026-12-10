@@ -360,16 +360,14 @@ pub struct Document {
 impl Document {
     /// Splits an optional YAML front matter from the Markdown body.
     ///
-    /// The front matter is returned only when it parses as a YAML mapping.
-    /// Anything else is previewed verbatim as Markdown so no text is lost.
+    /// The front matter is returned only when it is a YAML mapping within the
+    /// front-matter budget. Anything else is previewed verbatim as Markdown so
+    /// no text is lost and aliases are never expanded.
     pub fn markdown_parts(&self) -> (Option<&str>, &str) {
-        let Some((frontmatter, body)) = package::document_parts(&self.text) else {
+        let Some((frontmatter, body)) = package::frontmatter_parts(&self.text) else {
             return (None, self.text.as_str());
         };
-        match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(frontmatter) {
-            Ok(serde_yaml_ng::Value::Mapping(_)) => (Some(frontmatter), body),
-            _ => (None, self.text.as_str()),
-        }
+        (Some(frontmatter), body)
     }
 }
 

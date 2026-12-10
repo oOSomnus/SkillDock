@@ -7,6 +7,7 @@
 use crate::i18n::{LocalizedContext, LocalizedText as Text};
 
 use std::{
+    fmt,
     fs::{self, File},
     io::{self, Read},
     os::unix::{
@@ -17,6 +18,10 @@ use std::{
 };
 
 use anyhow::{Result, bail, ensure};
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
 
 use crate::discovery::Shape;
 
@@ -27,6 +32,12 @@ pub(crate) use cache::FileCache;
 pub(crate) const SKILL_FILE: &str = "SKILL.md";
 /// Upper bound for one document, so a bogus package cannot exhaust memory.
 pub(crate) const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
+/// Upper bound for YAML front matter, so parsing and extraction stay small.
+///
+/// Real metadata is a few hundred bytes; the extra room keeps unusually long
+/// descriptions valid without letting a crafted document spend the whole
+/// document limit on YAML.
+pub(crate) const FRONTMATTER_LIMIT: usize = 1024 * 1024;
 
 /// The parts of the YAML front matter SkillDock reads.
 #[derive(Clone)]
@@ -159,6 +170,62 @@ pub(crate) fn document_parts(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Splits the front matter the preview may show from the Markdown body.
+///
+/// Returns `None` unless the front matter is a YAML mapping within
+/// [`FRONTMATTER_LIMIT`]. Values are skipped while validating, so YAML
+/// aliases never expand; anything else stays in the Markdown preview.
+pub(crate) fn frontmatter_parts(text: &str) -> Option<(&str, &str)> {
+    let (frontmatter, body) = document_parts(text)?;
+    (frontmatter.len() <= FRONTMATTER_LIMIT && is_mapping(frontmatter))
+        .then_some((frontmatter, body))
+}
+
+/// Whether `frontmatter` parses as a top-level YAML mapping.
+fn is_mapping(frontmatter: &str) -> bool {
+    serde_yaml_ng::from_str::<AnyMapping>(frontmatter).is_ok()
+}
+
+/// Accepts any YAML mapping and discards its entries.
+///
+/// Unlike [`serde_yaml_ng::Value`], skipped values are never materialized, so
+/// alias expansion is bounded by the frontmatter length.
+struct AnyMapping;
+
+impl<'de> Deserialize<'de> for AnyMapping {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct MappingVisitor;
+
+        impl<'de> Visitor<'de> for MappingVisitor {
+            type Value = AnyMapping;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a YAML mapping")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(AnyMapping)
+            }
+        }
+
+        deserializer.deserialize_any(MappingVisitor)
+    }
+}
+
+/// The front matter fields the library reads; other fields are skipped.
+#[derive(Deserialize)]
+struct MetadataFields {
+    name: Option<String>,
+    description: Option<String>,
+}
+
 /// Parses `name` (required) and `description` (optional) from the front
 /// matter. Other fields are ignored.
 pub(crate) fn parse_metadata(text: &str) -> Result<Metadata> {
@@ -166,21 +233,23 @@ pub(crate) fn parse_metadata(text: &str) -> Result<Metadata> {
         "YAML front matter is missing",
         "缺少 YAML frontmatter",
     ))?;
-    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(frontmatter).localized(Text::new(
+    ensure!(
+        frontmatter.len() <= FRONTMATTER_LIMIT,
+        Text::new(
+            "The YAML front matter is too large",
+            "YAML frontmatter 过大"
+        )
+    );
+    let fields: MetadataFields = serde_yaml_ng::from_str(frontmatter).localized(Text::new(
         "Could not parse the YAML front matter",
         "YAML frontmatter 无法解析",
     ))?;
-    let name = value
-        .get("name")
-        .and_then(serde_yaml_ng::Value::as_str)
+    let name = fields
+        .name
         .localized(Text::new("The skill name is missing", "缺少技能名称"))?;
-    let description = value
-        .get("description")
-        .and_then(serde_yaml_ng::Value::as_str)
-        .unwrap_or_default();
     Ok(Metadata {
-        name: name.to_owned(),
-        description: description.to_owned(),
+        name,
+        description: fields.description.unwrap_or_default(),
     })
 }
 
@@ -606,5 +675,35 @@ mod tests {
         ] {
             assert_eq!(split(text), (None, text.to_owned()), "{text:?}");
         }
+    }
+
+    #[test]
+    fn frontmatter_keeps_cyclic_aliases_raw() {
+        let text = "---\nname: aliased\ndescription: Aliases stay raw.\nmetadata: &loop [*loop]\n---\n# Body\n";
+        let (frontmatter, body) = split(text);
+        assert_eq!(
+            frontmatter.as_deref(),
+            Some("name: aliased\ndescription: Aliases stay raw.\nmetadata: &loop [*loop]\n")
+        );
+        assert_eq!(body, "# Body\n");
+        assert_eq!(parse_metadata(text).expect("metadata").name, "aliased");
+    }
+
+    #[test]
+    fn metadata_resolves_scalar_aliases() {
+        let text = "---\nshared: &summary An aliased description.\nname: alias-meta\ndescription: *summary\n---\n";
+        let metadata = parse_metadata(text).expect("metadata");
+        assert_eq!(metadata.name, "alias-meta");
+        assert_eq!(metadata.description, "An aliased description.");
+    }
+
+    #[test]
+    fn frontmatter_over_the_budget_is_previewed_as_markdown() {
+        let text = format!(
+            "---\nname: oversized\n# {}\n---\n# Body\n",
+            "x".repeat(FRONTMATTER_LIMIT)
+        );
+        assert_eq!(split(&text), (None, text.clone()));
+        assert!(parse_metadata(&text).is_err());
     }
 }
