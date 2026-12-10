@@ -1,6 +1,8 @@
 //! Detail pane: rendered document, editor, deployment controls, and per-skill
 //! source and version management.
 
+use std::collections::BTreeSet;
+
 use accesskit::Role;
 use skilldock::{
     i18n::Language,
@@ -266,23 +268,61 @@ impl Desktop {
                         )
                     }),
             )
+            .when(
+                !group.entries.iter().any(Entry::adoptable)
+                    && group.entries.iter().any(|entry| entry.owned_by.is_none()),
+                |view| {
+                    view.child(subtle(
+                        palette,
+                        language.text(
+                            "No external sources for this skill can be migrated. See the reasons below.",
+                            "此技能没有可迁移的外部来源，原因见下方。",
+                        ),
+                    ))
+                },
+            )
             .when(!group.variants.is_empty(), |view| {
                 view.child(
                     div()
                         .flex()
                         .flex_col()
-                        .child(subtle(palette, language.text("In library", "资料库")))
+                        .gap_1()
+                        .child(subtle(palette, language.text("Library copies", "资料库副本")))
+                        .child(subtle(
+                            palette,
+                            language.text(
+                                "The original source is recorded for reference; it does not need to exist.",
+                                "历史来源仅供参考，不要求该路径仍然存在。",
+                            ),
+                        ))
                         .children(group.variants.iter().enumerate().map(|(index, variant)| {
                             let target = DeleteTarget::Variant(variant.id.clone());
                             let selection = Selection::Library(variant.id.clone());
-                            item(
-                                palette,
-                                match language {
-                                    Language::English => format!("Version {}", index + 1),
-                                    Language::Chinese => format!("版本 {}", index + 1),
-                                },
-                                display_path(&variant.origin),
-                            )
+                            let linked: BTreeSet<&str> = group
+                                .entries
+                                .iter()
+                                .filter(|entry| {
+                                    entry.owned_by.as_ref() == Some(&variant.id)
+                                        && entry.source.target.is_some()
+                                })
+                                .flat_map(|entry| entry.source.readers.iter().map(String::as_str))
+                                .collect();
+                            let linked = if linked.is_empty() {
+                                language
+                                    .text("Not linked to any tool", "未链接到任何工具")
+                                    .to_owned()
+                            } else {
+                                format!(
+                                    "{}{}",
+                                    language.text("Linked tools: ", "已链接的工具："),
+                                    linked
+                                        .into_iter()
+                                        .collect::<Vec<_>>()
+                                        .join(language.text(", ", "、"))
+                                )
+                            };
+                            item(palette, library_version(language, index + 1), String::new())
+                            .flex_wrap()
                             .when_some(tool.filter(|_| variant.digest.is_some()), |row, tool| {
                                 let name = name.clone();
                                 let id = variant.id.clone();
@@ -327,6 +367,35 @@ impl Desktop {
                                         this.plan_delete(target.clone(), window, cx)
                                     })),
                             )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(subtle(
+                                        palette,
+                                        format!(
+                                            "{}{}",
+                                            language.text("Stored in: ", "存储位置："),
+                                            display_path(
+                                                variant
+                                                    .document
+                                                    .parent()
+                                                    .unwrap_or(&variant.document)
+                                            ),
+                                        ),
+                                    ))
+                                    .child(subtle(
+                                        palette,
+                                        format!(
+                                            "{}{}",
+                                            language.text("Original source: ", "历史来源："),
+                                            display_path(&variant.origin),
+                                        ),
+                                    ))
+                                    .child(subtle(palette, linked)),
+                            )
                         })),
                 )
             })
@@ -344,6 +413,38 @@ impl Desktop {
                                 entry.source.readers[0].clone()
                             } else {
                                 language.text("Shared folder", "共享目录").to_owned()
+                            };
+                            let linked = entry
+                                .owned_by
+                                .as_ref()
+                                .and_then(|id| {
+                                    group.variants.iter().position(|variant| &variant.id == id)
+                                })
+                                .map(|index| library_version(language, index + 1));
+                            let detail = if entry.owned_by.is_none() && !entry.adoptable() {
+                                Some(format!(
+                                    "{}{}",
+                                    language.text("Cannot migrate: ", "无法迁移："),
+                                    entry.issue.as_ref().map_or_else(
+                                        || language
+                                            .text(
+                                                "This installation could not be verified.",
+                                                "无法验证此安装。",
+                                            )
+                                            .to_owned(),
+                                        |issue| issue.get(language).to_owned(),
+                                    ),
+                                ))
+                            } else {
+                                entry
+                                    .issue
+                                    .as_ref()
+                                    .map(|issue| issue.get(language).to_owned())
+                            };
+                            let delete = if entry.source.link.is_some() {
+                                language.text("Delete link…", "删除链接…")
+                            } else {
+                                language.text("Delete installation…", "删除安装…")
                             };
                             let row = item(palette, title, display_path(&entry.source.path))
                                 .child(
@@ -392,31 +493,43 @@ impl Desktop {
                                 )
                                 .when(entry.deletable(), |row| {
                                     row.child(
-                                        control(
-                                            ("delete-source", index),
-                                            language.text("Delete", "删除"),
-                                        )
-                                        .disabled(self.busy)
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.plan_delete(target.clone(), window, cx)
-                                            }),
-                                        ),
+                                        control(("delete-source", index), delete)
+                                            .disabled(self.busy)
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.plan_delete(target.clone(), window, cx)
+                                                }),
+                                            ),
                                     )
                                 });
-                            div().child(row).when_some(
-                                entry.deletion_issue.as_ref(),
-                                |row, reason| {
-                                    row.child(subtle(
+                            div()
+                                .child(row)
+                                .when_some(linked, |view, version| {
+                                    view.child(subtle(
                                         palette,
                                         format!(
-                                            "{}. {}",
-                                            language.text("Delete unavailable", "无法删除"),
-                                            reason.get(language),
+                                            "{}{}",
+                                            language.text("Linked to: ", "链接到："),
+                                            version
                                         ),
                                     ))
-                                },
-                            )
+                                })
+                                .when_some(detail, |view, detail| {
+                                    view.child(subtle(palette, detail))
+                                })
+                                .when_some(
+                                    entry.deletion_issue.as_ref(),
+                                    |row, reason| {
+                                        row.child(subtle(
+                                            palette,
+                                            format!(
+                                                "{}. {}",
+                                                language.text("Delete unavailable", "无法删除"),
+                                                reason.get(language),
+                                            ),
+                                        ))
+                                    },
+                                )
                         })),
                 )
             })
@@ -431,7 +544,15 @@ impl Desktop {
     fn deploy_view(&self, group: &SkillGroup, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let language = self.language;
         let palette = Palette::current(cx);
-        let Some(Selection::Library(id)) = &self.selection else {
+        let selected = match &self.selection {
+            Some(Selection::Library(id)) => group
+                .variants
+                .iter()
+                .position(|variant| &variant.id == id)
+                .map(|index| (id, index + 1)),
+            _ => None,
+        };
+        let Some((id, selected_version)) = selected else {
             return scroll("deploy-unmanaged")
                 .child(subtle(
                     palette,
@@ -525,28 +646,54 @@ impl Desktop {
                         let shared = visible.iter().any(|entry| {
                             entry.owned_by.as_ref() == Some(id) && entry.source.readers.len() > 1
                         });
+                        let linked: Vec<_> = group
+                            .variants
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, variant)| {
+                                visible
+                                    .iter()
+                                    .any(|entry| entry.owned_by.as_ref() == Some(&variant.id))
+                            })
+                            .map(|(index, _)| library_version(language, index + 1))
+                            .collect();
                         let status = match (active, shared, external, other, manageable) {
-                            (true, true, _, _, _) => {
-                                language.text("Enabled via shared folder", "由共享目录启用")
+                            (true, true, _, _, _) => language
+                                .text("Enabled via shared folder", "由共享目录启用")
+                                .to_owned(),
+                            (true, false, _, _, _) => language.text("Enabled", "已启用").to_owned(),
+                            (_, _, true, _, _) => language
+                                .text("Installed outside SkillDock", "由 SkillDock 之外安装")
+                                .to_owned(),
+                            (_, _, _, true, _) if !linked.is_empty() => format!(
+                                "{}{}",
+                                language.text("Linked to: ", "链接到："),
+                                linked.join(language.text(", ", "、"))
+                            ),
+                            (_, _, _, true, _) => language
+                                .text("Using another version", "使用其他版本")
+                                .to_owned(),
+                            (_, _, _, _, true) => {
+                                language.text("Unreadable link", "链接无法读取").to_owned()
                             }
-                            (true, false, _, _, _) => language.text("Enabled", "已启用"),
-                            (_, _, true, _, _) => language.text("External copy", "有外部副本"),
-                            (_, _, _, true, _) => {
-                                language.text("Using another version", "使用其他版本")
-                            }
-                            (_, _, _, _, true) => language.text("Unreadable link", "链接无法读取"),
-                            _ => language.text("Disabled", "未启用"),
+                            _ => language.text("Disabled", "未启用").to_owned(),
                         };
                         let text = if manageable {
-                            language.text("Disable", "停用")
+                            language.text("Disable", "停用").to_owned()
                         } else if external {
-                            language.text("Sources & versions", "来源与版本")
+                            language
+                                .text("View tool sources", "查看工具来源")
+                                .to_owned()
                         } else if other {
-                            language.text("Use this version", "换用此版本")
+                            format!(
+                                "{}{}…",
+                                language.text("Switch to version ", "切换到版本 "),
+                                selected_version
+                            )
                         } else {
-                            language.text("Enable", "启用")
+                            language.text("Enable", "启用").to_owned()
                         };
-                        item(palette, harness.clone(), status.to_owned()).child(
+                        item(palette, harness.clone(), status).child(
                             control(("toggle", index), text)
                                 .outline()
                                 .disabled(self.busy)
@@ -566,11 +713,9 @@ impl Desktop {
 /// Short state label for a scanned installation.
 fn entry_state(language: Language, entry: &Entry) -> &'static str {
     if entry.source.target.is_none() {
-        language.text("Broken link", "断开")
+        language.text("Broken link", "断开的链接")
     } else if entry.owned_by.is_some() {
-        language.text("Managed", "已接管")
-    } else if entry.issue.is_some() {
-        language.text("Needs review", "需要检查")
+        language.text("Managed link", "托管链接")
     } else if entry.source.link.is_some() {
         language.text("External link", "外部链接")
     } else {

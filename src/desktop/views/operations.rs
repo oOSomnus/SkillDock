@@ -33,12 +33,18 @@ impl Desktop {
             .iter()
             .map(|entry| &entry.source.path)
             .collect();
-        let review = self.snapshot.groups.iter().filter(|group| {
-            group
-                .entries
-                .iter()
-                .any(|entry| entry.adoptable() && !included.contains(&entry.source.path))
-        });
+        let mut review = self
+            .snapshot
+            .groups
+            .iter()
+            .filter(|group| {
+                group
+                    .entries
+                    .iter()
+                    .any(|entry| entry.adoptable() && !included.contains(&entry.source.path))
+            })
+            .peekable();
+        let review_any = review.peek().is_some();
         let title = if plan.group.is_some() {
             language.text("Choose sources to migrate", "选择要迁移的来源")
         } else if plan.first_run {
@@ -62,10 +68,26 @@ impl Desktop {
         } else {
             language.text("Cancel", "取消")
         };
+        let empty = if plan.group.is_some() {
+            language.text(
+                "This skill has no sources that can be migrated.",
+                "此技能没有可迁移的来源。",
+            )
+        } else if review_any {
+            language.text(
+                "No sources are ready for bulk migration. Review the skills below individually.",
+                "没有可批量迁移的来源，请在下方逐个查看。",
+            )
+        } else {
+            language.text(
+                "No eligible external sources were found. Check a skill’s Sources & versions for details about its installations.",
+                "未找到可迁移的外部来源。可在技能的「来源与版本」查看安装详情。",
+            )
+        };
         page(palette, title,
             scroll("migration-scroll").track_scroll(&self.migration_scroll).flex().flex_col().gap_4()
                 .child(subtle(palette, language.text("Migration replaces the original entries with links. Restore the originals from migration history.", "迁移后，原位置会改为链接。可以在迁移记录中恢复原件。")))
-                .when(plan.entries.is_empty(), |view| view.child(subtle(palette, language.text("No skills are ready for bulk migration.", "没有可批量迁移的技能。"))))
+                .when(plan.entries.is_empty(), |view| view.child(subtle(palette, empty)))
                 .when(show_versions, |view| view.child(div().flex().flex_col().gap_2()
                     .child(div().flex().items_center().gap_2()
                         .child(section_text(language.text("Version to deploy", "迁移时使用的版本")))
@@ -120,8 +142,7 @@ impl Desktop {
                                 }))))
                 })))
                 .when(plan.group.is_none(), |view| {
-                    let mut review = review.peekable();
-                    if review.peek().is_none() {
+                    if !review_any {
                         return view;
                     }
                     view.child(div().flex().flex_col().gap_1()
@@ -524,21 +545,22 @@ impl Desktop {
                                     section.child(section_text(changes[0].skill_name.clone()))
                                 })
                                 .children(changes.iter().map(|change| {
+                                    let readers = change.readers.join(language.text(", ", "、"));
                                     let action = if change.replacing() {
-                                        language.text("Use this version", "换用此版本")
+                                        match language {
+                                            Language::English => {
+                                                format!("Switch version for {readers}")
+                                            }
+                                            Language::Chinese => {
+                                                format!("为 {readers} 切换版本")
+                                            }
+                                        }
                                     } else if change.enabling() {
-                                        language.text("Enable", "启用")
+                                        format!("{} {readers}", language.text("Enable", "启用"))
                                     } else {
-                                        language.text("Disable", "停用")
+                                        format!("{} {readers}", language.text("Disable", "停用"))
                                     };
-                                    item(
-                                        palette,
-                                        format!(
-                                            "{action} {}",
-                                            change.readers.join(language.text(", ", "、"))
-                                        ),
-                                        display_path(&change.path),
-                                    )
+                                    item(palette, action, display_path(&change.path))
                                     .when(
                                         change.readers.len() > 1,
                                         |row| {
@@ -551,6 +573,18 @@ impl Desktop {
                                     )
                                 }))
                         }),
+                )
+                .when(
+                    plan.changes.iter().any(|change| change.replacing()),
+                    |view| {
+                        view.child(subtle(
+                            palette,
+                            language.text(
+                                "Switching changes the tool’s link. Both versions stay in the library.",
+                                "切换会更改工具的链接，两个版本都会保留在资料库。",
+                            ),
+                        ))
+                    },
                 )
                 .children(plan.notes.iter().map(|item| issue(palette, language, item))),
             div()
