@@ -55,7 +55,7 @@ impl Desktop {
                         .flex_1()
                         .min_w(px(60.))
                         .text_ellipsis()
-                        .text_size(px(14.))
+                        .text_size(font_rem(14.))
                         .tooltip({
                             let label = label.clone();
                             move |window, cx| Tooltip::new(label.clone()).build(window, cx)
@@ -246,7 +246,7 @@ impl Desktop {
                 div()
                     .min_w_0()
                     .flex_1()
-                    .text_size(px(13.))
+                    .text_size(font_rem(13.))
                     .text_ellipsis()
                     .child(name),
             )
@@ -317,8 +317,8 @@ impl Desktop {
                     .h_full()
                     .disabled(disabled)
                     .font_family(MONO)
-                    .text_size(px(14.))
-                    .line_height(px(22.)),
+                    .text_size(font_rem(14.))
+                    .line_height(font_rem(22.)),
             )
             .child(accessibility::text_input(
                 "skill-editor",
@@ -376,8 +376,8 @@ impl Desktop {
                                             .border_color(color(palette.line))
                                             .bg(color(palette.sidebar))
                                             .font_family(MONO)
-                                            .text_size(px(14.))
-                                            .line_height(px(22.))
+                                            .text_size(font_rem(14.))
+                                            .line_height(font_rem(22.))
                                             .child(yaml.clone())
                                             .child(accessibility::label(
                                                 Role::Label,
@@ -390,8 +390,8 @@ impl Desktop {
                 }
                 FilePreview::Text(text) => div()
                     .font_family(MONO)
-                    .text_size(px(14.))
-                    .line_height(px(22.))
+                    .text_size(font_rem(14.))
+                    .line_height(font_rem(22.))
                     .child(text.clone())
                     .child(accessibility::label(Role::Label, text.to_string())),
                 FilePreview::Image(image) => {

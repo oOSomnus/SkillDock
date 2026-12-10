@@ -58,8 +58,8 @@ impl Render for Desktop {
                 ]))),
                 ..gpui::font(FONT)
             })
-            .text_size(px(BODY))
-            .line_height(px(24.))
+            .text_size(font_rem(BODY))
+            .line_height(font_rem(24.))
             .child(
                 accessibility::region(
                     "toolbar",
@@ -138,7 +138,7 @@ impl Desktop {
                     .child(skilldock_icon(palette))
                     .child(
                         div()
-                            .text_size(px(TITLE))
+                            .text_size(font_rem(TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("SkillDock"),
                     ),
@@ -267,13 +267,10 @@ impl Desktop {
                                     .items_center()
                                     .gap_2()
                                     .when(self.bulk_selection.is_none(), |row| {
-                                        row.child(
-                                            subtle(
-                                                palette,
-                                                language.count(groups.len(), "item", "items", "项"),
-                                            )
-                                            .text_size(px(12.)),
-                                        )
+                                        row.child(subtle(
+                                            palette,
+                                            language.count(groups.len(), "item", "items", "项"),
+                                        ))
                                     })
                                     .when(self.filter != Filter::Conflicts, |row| {
                                         row.child(self.bulk_mode_button(groups.is_empty(), cx))
@@ -451,7 +448,7 @@ impl Desktop {
             .bg(color(palette.surface))
             .border_t_1()
             .border_color(color(palette.line))
-            .text_size(px(12.))
+            .text_size(font_rem(12.))
             .child(
                 div()
                     .min_w_0()
@@ -655,8 +652,8 @@ fn row_text(
             div()
                 .w_full()
                 .truncate()
-                .text_size(px(BODY))
-                .line_height(px(24.))
+                .text_size(font_rem(BODY))
+                .line_height(font_rem(24.))
                 .child(title.into()),
         )
         .child(
@@ -664,8 +661,8 @@ fn row_text(
                 .w_full()
                 .truncate()
                 .font_weight(FontWeight::NORMAL)
-                .text_size(px(CAPTION))
-                .line_height(px(16.))
+                .text_size(font_rem(CAPTION))
+                .line_height(font_rem(16.))
                 .text_color(color(if warning {
                     palette.warning
                 } else {
@@ -680,8 +677,8 @@ fn title_text(value: impl Into<SharedString>) -> Div {
     let value = value.into();
     div()
         .relative()
-        .text_size(px(TITLE))
-        .line_height(px(32.))
+        .text_size(font_rem(TITLE))
+        .line_height(font_rem(32.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(value.clone())
         .child(accessibility::label(Role::Heading, value.to_string()))
@@ -692,7 +689,7 @@ fn section_text(value: impl Into<SharedString>) -> Div {
     let value = value.into();
     div()
         .relative()
-        .text_size(px(BODY))
+        .text_size(font_rem(BODY))
         .font_weight(FontWeight::SEMIBOLD)
         .child(value.clone())
         .child(accessibility::label(Role::Heading, value.to_string()))
@@ -703,7 +700,7 @@ fn subtle(palette: &Palette, value: impl Into<SharedString>) -> Div {
     let value = value.into();
     div()
         .relative()
-        .text_size(px(CAPTION))
+        .text_size(font_rem(CAPTION))
         .text_color(color(palette.muted))
         .child(value.clone())
         .child(accessibility::label(Role::Label, value.to_string()))
@@ -718,8 +715,8 @@ fn path_label(palette: &Palette, path: String) -> Div {
 fn path_text(palette: &Palette, path: String) -> Div {
     div()
         .relative()
-        .text_size(px(CAPTION))
-        .line_height(px(20.))
+        .text_size(font_rem(CAPTION))
+        .line_height(font_rem(20.))
         .font_family(MONO)
         .text_color(color(palette.muted))
         .child(path.clone())
@@ -735,7 +732,7 @@ fn tag(palette: &Palette, label: impl Into<SharedString>, warning: bool) -> Div 
         .px_2()
         .py(px(1.))
         .rounded(px(INPUT_RADIUS))
-        .text_size(px(CAPTION))
+        .text_size(font_rem(CAPTION))
         .bg(color(if warning {
             palette.warning_surface
         } else {
@@ -771,7 +768,7 @@ fn item(palette: &Palette, title: impl Into<SharedString>, path: String) -> Div 
                 .child(
                     div()
                         .relative()
-                        .text_size(px(BODY))
+                        .text_size(font_rem(BODY))
                         .font_weight(FontWeight::MEDIUM)
                         .child(title.clone())
                         .child(accessibility::label(Role::Label, title.to_string())),

@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use gpui::{App, Global, Hsla, Window, WindowAppearance, px, rgb};
+use gpui::{App, Global, Hsla, Rems, Window, WindowAppearance, px, rems, rgb};
 use gpui_component::{Theme, ThemeMode};
-use skilldock::library::Appearance;
+use skilldock::library::{Appearance, FontSize};
 
 pub(super) const FONT: &str = "Noto Sans";
 pub(super) const CJK_FONT: &str = "Noto Sans CJK SC";
@@ -200,15 +200,19 @@ fn resolve(preference: Appearance, system: WindowAppearance) -> (ThemeMode, &'st
     }
 }
 
-/// Apply the same semantic palette to SkillDock and its GPUI widgets.
-pub(super) fn apply(preference: Appearance, window: &mut Window, cx: &mut App) {
+/// Apply the same semantic palette and type scale to SkillDock and its GPUI widgets.
+pub(super) fn apply(
+    preference: Appearance,
+    font_size: FontSize,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let (mode, palette) = resolve(preference, window.appearance());
     Theme::change(mode, None, cx);
     cx.set_global(CurrentPalette(palette));
 
     let theme = Theme::global_mut(cx);
     theme.font_family = FONT.into();
-    theme.font_size = px(BODY);
     theme.mono_font_family = MONO.into();
     theme.radius = px(INPUT_RADIUS);
     theme.shadow = false;
@@ -252,7 +256,21 @@ pub(super) fn apply(preference: Appearance, window: &mut Window, cx: &mut App) {
     let editor = &mut Arc::make_mut(&mut theme.highlight_theme).style;
     editor.editor_background = Some(color(palette.surface));
     editor.editor_foreground = Some(color(palette.ink));
+    apply_font_size(font_size, window, cx);
+}
+
+/// Sets the interface type scale; `Root` re-applies it as the window rem size.
+pub(super) fn apply_font_size(font_size: FontSize, window: &mut Window, cx: &mut App) {
+    let size = px(f32::from(font_size.pixels()));
+    let theme = Theme::global_mut(cx);
+    theme.font_size = size;
+    theme.mono_font_size = font_rem(13.).to_pixels(size);
     window.refresh();
+}
+
+/// A rem length that keeps its default-pixel proportion at every type size.
+pub(super) fn font_rem(default_px: f32) -> Rems {
+    rems(default_px / BODY)
 }
 
 #[cfg(test)]

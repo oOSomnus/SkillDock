@@ -8,12 +8,12 @@ use std::ops::Range;
 
 use accesskit::{Node, Role};
 use gpui::{AnyElement, App, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
-use gpui_component::text::TextView;
+use gpui_component::text::{TextView, TextViewStyle};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use super::{
     accessibility,
-    theme::{BODY, Palette, color},
+    theme::{BODY, Palette, color, font_rem},
 };
 use gpui_component::ActiveTheme;
 
@@ -144,6 +144,10 @@ impl Preview {
         } else {
             "light-preview-block"
         };
+        let heading = TextViewStyle {
+            heading_base_font_size: font_rem(14.).to_pixels(cx.theme().font_size),
+            ..Default::default()
+        };
         let children = self
             .0
             .iter()
@@ -152,10 +156,11 @@ impl Preview {
                     *key += 1;
                     let content =
                         TextView::markdown((block_id, *key), markdown.clone(), window, cx)
+                            .style(heading.clone())
                             .selectable(true)
                             .w_full()
-                            .text_size(px(BODY))
-                            .line_height(px(24.));
+                            .text_size(font_rem(BODY))
+                            .line_height(font_rem(24.));
                     div()
                         .relative()
                         .w_full()
@@ -187,7 +192,7 @@ impl Preview {
                             .flex()
                             .items_start()
                             .gap_2()
-                            .line_height(px(24.))
+                            .line_height(font_rem(24.))
                             .child(
                                 div()
                                     .min_w(px(15.))

@@ -31,8 +31,8 @@ use skilldock::{
     discovery::Environment,
     i18n::{Language, LocalizedText as Text},
     library::{
-        Appearance, Choice, DeletePlan, DeleteTarget, Entry, Library, LinkPlan, MigrationProgress,
-        Report, SkillGroup, Snapshot, SnapshotCache,
+        Appearance, Choice, DeletePlan, DeleteTarget, Entry, FontSize, Library, LinkPlan,
+        MigrationProgress, Report, SkillGroup, Snapshot, SnapshotCache,
     },
 };
 
@@ -225,6 +225,8 @@ pub struct Desktop {
     initialized: bool,
     /// Current appearance preference.
     appearance: Appearance,
+    /// Current interface font size.
+    font_size: FontSize,
     /// Current interface language.
     language: Language,
     /// Whether a background job is in flight; blocks conflicting actions.
@@ -285,7 +287,7 @@ impl Desktop {
     /// captures the current `work_epoch` and skips applying a result if the
     /// user started another job in the meantime.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        theme::apply(Appearance::System, window, cx);
+        theme::apply(Appearance::System, FontSize::Default, window, cx);
         let language = Language::system();
         apply_widget_locale(language);
         let accessibility_requests = accessibility::Accessibility::install(cx);
@@ -299,7 +301,7 @@ impl Desktop {
         let mut subscriptions = vec![Self::watch_input(&search, cx)];
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             if this.appearance == Appearance::System {
-                theme::apply(this.appearance, window, cx);
+                theme::apply(this.appearance, this.font_size, window, cx);
                 cx.notify();
             }
         }));
@@ -384,6 +386,7 @@ impl Desktop {
             migration_status: None,
             initialized: false,
             appearance: Appearance::System,
+            font_size: FontSize::Default,
             language,
             busy: false,
             work_epoch: 0,
@@ -517,11 +520,12 @@ impl Desktop {
                     library.data_dir().to_owned(),
                     library.appearance()?,
                     library.language()?,
+                    library.font_size()?,
                     snapshot,
                 ))
             },
             |this, result, window, cx| {
-                let (data, appearance, language, snapshot) = match result {
+                let (data, appearance, language, font_size, snapshot) = match result {
                     Ok(value) => value,
                     Err(error) => {
                         this.notice = Some((Text::from_error(&error), true));
@@ -534,7 +538,11 @@ impl Desktop {
                 }
                 if this.appearance != appearance {
                     this.appearance = appearance;
-                    theme::apply(appearance, window, cx);
+                    this.font_size = font_size;
+                    theme::apply(appearance, font_size, window, cx);
+                } else if this.font_size != font_size {
+                    this.font_size = font_size;
+                    theme::apply_font_size(font_size, window, cx);
                 }
                 let show_first_run = !this.initialized && snapshot.first_run;
                 this.initialized = true;
@@ -621,7 +629,23 @@ impl Desktop {
             move |library| library.set_appearance(appearance),
             move |this, (), window, cx| {
                 this.appearance = appearance;
-                theme::apply(appearance, window, cx);
+                theme::apply(appearance, this.font_size, window, cx);
+            },
+        );
+    }
+
+    /// Persists and applies a new font size preference.
+    fn choose_font_size(&mut self, font_size: FontSize, window: &Window, cx: &mut Context<Self>) {
+        if self.font_size == font_size {
+            return;
+        }
+        self.work(
+            window,
+            cx,
+            move |library| library.set_font_size(font_size),
+            move |this, (), window, cx| {
+                this.font_size = font_size;
+                theme::apply_font_size(font_size, window, cx);
             },
         );
     }

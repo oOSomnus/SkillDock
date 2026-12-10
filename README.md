@@ -13,7 +13,7 @@ sudo apt install build-essential pkg-config libfontconfig1-dev libfreetype-dev \
 cargo run --locked
 ```
 
-Choose System, Bright, Day, Dusk, or Night in the settings page. System uses Day or Dusk to match the desktop appearance. SkillDock saves the palette and interface language between launches. The language buttons in settings switch between English and Simplified Chinese. See the [OpenBridge implementation and verification notes](docs/openbridge.md).
+Choose System, Bright, Day, Dusk, or Night in the settings page. System uses Day or Dusk to match the desktop appearance. SkillDock saves the palette, interface language, and font size between launches. The language buttons in settings switch between English and Simplified Chinese; the font size buttons choose 14, 16, or 20 px body text. See the [OpenBridge implementation and verification notes](docs/openbridge.md).
 
 ## Use the command line
 
