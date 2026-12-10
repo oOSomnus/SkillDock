@@ -659,6 +659,16 @@ impl Library {
         self.scan_with_cache(None)
     }
 
+    /// Finds one discovered installation by its exact path without building a
+    /// snapshot or hashing unrelated package contents.
+    pub fn find_installation(&self, path: &Path) -> Result<Option<Installation>> {
+        Ok(self
+            .scan()?
+            .installations
+            .into_iter()
+            .find(|source| source.path == path))
+    }
+
     fn scan_with_cache(&self, files: Option<&mut FileCache>) -> Result<Scan> {
         let mut query = self
             .db

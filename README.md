@@ -27,11 +27,11 @@ skilldock deploy -h
 skilldock deploy enable -h
 ```
 
-Preview a change first, then apply the printed token:
+Preview a change first, then apply the printed token. Set `version_id` from the `variant` row of `skilldock show <skill-name>` and `token` from the preview's `confirm` row:
 
 ```sh
-skilldock deploy enable variant <version-id> tool Codex
-skilldock deploy enable --apply <token> -- variant <version-id> tool Codex
+skilldock deploy enable variant "$version_id" tool Codex
+skilldock deploy enable --apply "$token" -- variant "$version_id" tool Codex
 ```
 
 `status`, `list`, `show`, `import`, `files`, `tools`, `migrate`, and `delete` cover the rest of the local library workflow. Preview rows and `confirm` tokens are tab-separated; warnings and notes go to stderr. `files read` writes exact bytes, so redirect it for binary output.

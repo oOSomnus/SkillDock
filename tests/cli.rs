@@ -371,6 +371,13 @@ fn inspects_imports_and_edits_packages() -> Result<()> {
     )?;
     assert!(!stale.status.success());
     assert_eq!(read().stdout, b"Changed text.\n");
+    fs::create_dir_all(home.join(".local/share/skilldock/skills").join(&version))?;
+    fs::write(
+        home.join(".local/share/skilldock/skills")
+            .join(&version)
+            .join("outside"),
+        b"outside",
+    )?;
     let traversal = run(
         &home,
         vec![
@@ -382,6 +389,19 @@ fn inspects_imports_and_edits_packages() -> Result<()> {
         ],
     );
     assert!(!traversal.status.success());
+    assert!(stderr(&traversal).contains("Invalid path inside this skill"));
+
+    let fallback = home.join(".claude/skills").join("draft\tskill");
+    fs::create_dir_all(&fallback)?;
+    fs::write(fallback.join("SKILL.md"), "not front matter")?;
+    let listing = run(&home, ["list"]);
+    assert!(listing.status.success(), "{}", stderr(&listing));
+    let fallback_row = stdout(&listing)
+        .lines()
+        .find(|line| line.starts_with("skill\tdraft\\tskill\t"))
+        .expect("escaped fallback skill name")
+        .to_owned();
+    assert_eq!(fallback_row.split('\t').count(), 6);
 
     let special = dir.path().join("special package");
     skill(&special, "local-skill", "Special files")?;
@@ -884,6 +904,7 @@ fn migrates_reviews_history_and_restores() -> Result<()> {
     );
     assert!(migrated.status.success(), "{}", stderr(&migrated));
     assert!(stdout(&migrated).contains("changed\t1"));
+    assert!(stdout(&migrated).contains("first-run\tfalse"));
     let status = stdout(&run(&home, ["status"]));
     assert!(status.contains("first-run\tfalse"));
     assert!(status.contains("pending-migrations\t2"));

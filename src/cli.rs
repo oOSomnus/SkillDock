@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     ffi::{OsStr, OsString},
     fmt::Debug,
@@ -222,7 +223,7 @@ static ROOT: [Command; 10] = [
         "import",
         "Copy a discovered source into the library without moving it.",
         "skilldock import [--] <absolute-source>",
-        "Copies an adoptable source shown by `skilldock list` or `skilldock show`\ninto the library. The original source and tool installation stay in place.\nPrints the skill name and version ID.",
+        "Run `skilldock list` to find the skill name, then `skilldock show <skill-name>`\nto get the source path. Copies an adoptable source into the library. The original\nsource and tool installation stay in place. Prints the skill name and version ID.",
         Action::Import,
     ),
     group(
@@ -542,6 +543,16 @@ fn quote(value: &str) -> String {
     format!("{value:?}")
 }
 
+/// Escapes control characters in names that discovery may have taken from a
+/// directory, keeping ordinary valid skill names unchanged.
+fn escaped_name(value: &str) -> Cow<'_, str> {
+    if value.chars().any(char::is_control) {
+        Cow::Owned(value.chars().flat_map(|c| c.escape_default()).collect())
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
 fn quote_list(values: &[String]) -> String {
     format!("{values:?}")
 }
@@ -577,15 +588,18 @@ fn print_notes(notes: &[Diagnostic], tag: &str) {
     }
 }
 
-fn print_report(report: Report) -> Result<()> {
+fn print_report(report: Report, first_run_completed: bool) -> Result<()> {
     print_notes(&report.notes, "note");
     print_notes(&report.pending_cleanup, "pending-cleanup");
     println!("changed\t{}", report.changed);
+    if first_run_completed {
+        println!("first-run\tfalse");
+    }
     if !report.notes.is_empty() {
         if report.changed > 0 {
             bail!("Some changes failed; see notes above.");
         }
-        bail!("No changes applied; see notes above.");
+        bail!("No requested paths changed; see notes above.");
     }
     Ok(())
 }
@@ -616,7 +630,7 @@ fn find_entry<'a>(snapshot: &'a Snapshot, path: &Path) -> Option<&'a Entry> {
 fn skill_row(group: &skilldock::library::SkillGroup) -> String {
     format!(
         "skill\t{}\t{}\t{}\t{}\t{}",
-        group.name,
+        escaped_name(&group.name),
         group.conflict(),
         group.variants.len(),
         group.entries.len(),
@@ -712,7 +726,7 @@ fn command_install(command: &Command, args: Vec<OsString>) -> Result<()> {
     }
     let library = open()?;
     let variant = library.install_from_directory(Path::new(&directory))?;
-    println!("{}\t{}", variant.name, variant.id);
+    writeln!(io::stdout().lock(), "{}\t{}", variant.name, variant.id)?;
     Ok(())
 }
 
@@ -809,14 +823,13 @@ fn with_package_source<T>(
     match selector {
         Selector::Variant(id) => use_source(PackageSource::Variant(id)),
         Selector::Source(path) => {
-            let snapshot = library.snapshot()?;
-            let entry = find_entry(&snapshot, path).ok_or_else(|| {
+            let source = library.find_installation(path)?.ok_or_else(|| {
                 anyhow!(
                     "No discovered source has the exact path {}.",
                     path.display()
                 )
             })?;
-            use_source(PackageSource::Entry(entry))
+            use_source(PackageSource::Installation(&source))
         }
     }
 }
@@ -848,6 +861,16 @@ fn command_files(command: &Command, action: Action, operands: Vec<OsString>) -> 
         .map(|value| PathBuf::from(value))
         .unwrap_or_default();
     let library = open()?;
+    if action == Action::FilesRead {
+        let mut file = with_package_source(&library, &selector, |source| {
+            library.open_package_file(source, &member)
+        })?;
+        drop(library);
+        let mut stdout = io::stdout().lock();
+        io::copy(&mut file, &mut stdout)?;
+        stdout.flush()?;
+        return Ok(());
+    }
     match action {
         Action::FilesList => with_package_source(&library, &selector, |source| {
             let items = library.package_files(source)?;
@@ -885,12 +908,6 @@ fn command_files(command: &Command, action: Action, operands: Vec<OsString>) -> 
                 file.editable,
                 revision.unwrap_or_default()
             );
-            Ok(())
-        }),
-        Action::FilesRead => with_package_source(&library, &selector, |source| {
-            let mut file = library.open_package_file(source, &member)?;
-            let mut stdout = io::stdout().lock();
-            io::copy(&mut file, &mut stdout)?;
             Ok(())
         }),
         _ => unreachable!("not a files read command"),
@@ -1094,14 +1111,14 @@ fn finish_link_plan(
                 bail!("{}", changed_token_message());
             }
             let report = library.apply_links(plan)?;
-            print_report(report)
+            print_report(report, false)
         }
         None => {
             for change in &plan.changes {
                 println!(
                     "link\t{}\t{}\t{}\t{}",
                     change_tag(change),
-                    change.skill_name,
+                    escaped_name(&change.skill_name),
                     escaped_path(&change.path),
                     quote_list(&change.readers)
                 );
@@ -1225,13 +1242,14 @@ fn command_migrate(command: &Command, suggested: bool, args: Vec<OsString>) -> R
         return Ok(());
     }
     if apply.is_some() {
-        let report = library.migrate(&selections, choice, snapshot.first_run)?;
-        return print_report(report);
+        let report =
+            library.migrate_checked(&selections, choice, snapshot.first_run, chosen_digest)?;
+        return print_report(report, snapshot.first_run);
     }
     for entry in &selections {
         println!(
             "migration\t{}\t{}\t{}",
-            entry.source.name,
+            escaped_name(&entry.source.name),
             escaped_path(&entry.source.path),
             quote_list(&entry.source.readers)
         );
@@ -1402,7 +1420,7 @@ fn command_delete(command: &Command, args: Vec<OsString>) -> Result<()> {
             bail!("{}", changed_token_message());
         }
         let report = library.apply_delete(plan)?;
-        return print_report(report);
+        return print_report(report, false);
     }
     for link in &plan.links {
         println!(
