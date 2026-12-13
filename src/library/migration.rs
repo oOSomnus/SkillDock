@@ -11,7 +11,7 @@ use std::{
     fs,
     io::ErrorKind,
     os::unix::fs::symlink,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Result, ensure};
@@ -23,7 +23,10 @@ use crate::{
     package::{self, SKILL_FILE},
 };
 
-use super::{Choice, Entry, Library, Report, Variant, guard_root, record_deployment};
+use super::{
+    Choice, Entry, Library, Report, SkillSet, SkillSetMember, Variant, guard_root,
+    record_deployment, sets,
+};
 
 /// Progress through the preparation and link replacement work for a
 /// migration.
@@ -46,6 +49,16 @@ pub enum MigrationProgress {
         /// Total selections.
         total: usize,
     },
+}
+
+/// A local package whose input and content were validated before any copy.
+struct PreparedInstall {
+    /// Canonical package directory.
+    source: PathBuf,
+    /// Skill name from `SKILL.md`.
+    name: String,
+    /// Whole-package revision checked twice during preparation.
+    digest: blake3::Hash,
 }
 
 impl Library {
@@ -135,7 +148,25 @@ impl Library {
             return Ok(variant.clone());
         }
 
-        let id = uuid::Uuid::new_v4().to_string();
+        let staged = self.stage_variant(target, name, shape, digest)?;
+        let variant = self.register_variant(origin, name, staged)?;
+        known.push(variant.clone());
+        Ok(variant)
+    }
+
+    /// Copies a package into a staging directory shaped like its final
+    /// location, then validates the copy as it will be stored.
+    ///
+    /// The stage has the same package basename as `data/skills/<id>/<name>`,
+    /// so a link that leaves the package and reenters it by name resolves
+    /// exactly as it will after publication.
+    fn stage_variant(
+        &self,
+        target: &Path,
+        name: &str,
+        shape: Shape,
+        digest: blake3::Hash,
+    ) -> Result<tempfile::TempDir> {
         let skills = self.environment.data.join("skills");
         let staged = tempfile::Builder::new()
             .prefix(".import-")
@@ -157,6 +188,20 @@ impl Library {
             )
         );
         package::sync_directory(staged.path())?;
+        Ok(staged)
+    }
+
+    /// Publishes a staged package and records its version row.
+    ///
+    /// A failed registration removes the unregistered package again.
+    fn register_variant(
+        &self,
+        origin: &Path,
+        name: &str,
+        staged: tempfile::TempDir,
+    ) -> Result<Variant> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let skills = self.environment.data.join("skills");
         let stored = skills.join(&id);
         fs::rename(staged.path(), &stored)?;
         let register = (|| {
@@ -183,9 +228,7 @@ impl Library {
             }
             return Err(error);
         }
-        let variant = self.variant(id, name.to_owned(), origin.to_owned());
-        known.push(variant.clone());
-        Ok(variant)
+        Ok(self.variant(id, name.to_owned(), origin.to_owned()))
     }
 
     /// Copies one installation into the library without changing its source.
@@ -195,8 +238,8 @@ impl Library {
         self.ensure_variant(selection, &scan, &mut known)
     }
 
-    /// Installs a local skill directory, leaving its source and tool roots intact.
-    pub fn install_from_directory(&self, directory: &Path) -> Result<Variant> {
+    /// Validates a local package without copying it.
+    fn prepare_install(&self, directory: &Path) -> Result<PreparedInstall> {
         let source = directory.canonicalize().with_localized(|| {
             Text::new(
                 format!("Could not open skill directory {}", directory.display()),
@@ -246,14 +289,157 @@ impl Library {
                 "读取期间技能内容发生变化，请重试。",
             )
         );
-        self.store_variant(
-            &source,
-            &source,
-            &name,
-            Shape::Directory,
+        Ok(PreparedInstall {
+            source,
+            name,
             digest,
-            &mut self.variants(Some(&name))?,
+        })
+    }
+
+    /// Installs a local skill directory, leaving its source and tool roots intact.
+    pub fn install_from_directory(&self, directory: &Path) -> Result<Variant> {
+        let prepared = self.prepare_install(directory)?;
+        self.store_variant(
+            &prepared.source,
+            &prepared.source,
+            &prepared.name,
+            Shape::Directory,
+            prepared.digest,
+            &mut self.variants(Some(&prepared.name))?,
         )
+    }
+
+    /// Installs local package directories and adds their chosen versions to a
+    /// set, creating the set when needed.
+    ///
+    /// Preflight validates every input, every membership conflict, and every
+    /// package in its stored layout before anything is registered. A failure
+    /// while publishing can still leave packages registered individually,
+    /// but never changes the set.
+    pub fn install_skill_set(&mut self, name: &str, directories: &[PathBuf]) -> Result<SkillSet> {
+        sets::validate_set_name(name)?;
+        ensure!(
+            !directories.is_empty(),
+            Text::new(
+                "Expected at least one skill directory.",
+                "至少需要一个技能目录。",
+            )
+        );
+        ensure!(
+            !directories
+                .iter()
+                .any(|directory| directory.as_os_str().is_empty()),
+            Text::new("Empty skill directory path.", "技能目录路径为空。")
+        );
+        let current = self.lookup_skill_set(name)?;
+
+        let mut prepared: BTreeMap<String, PreparedInstall> = BTreeMap::new();
+        for directory in directories {
+            let install = self.prepare_install(directory)?;
+            if let Some(existing) = prepared.get(&install.name) {
+                ensure!(
+                    existing.digest == install.digest,
+                    Text::new(
+                        format!(
+                            "Multiple versions of {} were supplied. Choose one.",
+                            install.name
+                        ),
+                        format!("同一批次提供了 {} 的多个版本，请选择一个。", install.name),
+                    )
+                );
+                continue;
+            }
+            prepared.insert(install.name.clone(), install);
+        }
+
+        let mut existing_names = BTreeSet::new();
+        for (skill_name, install) in &prepared {
+            let Some(member) = current.as_ref().and_then(|set| {
+                set.members
+                    .iter()
+                    .find(|item| item.skill_name == *skill_name)
+            }) else {
+                continue;
+            };
+            let variant = self.find_variant(&member.variant_id)?;
+            ensure!(
+                variant.digest == Some(install.digest),
+                Text::new(
+                    format!(
+                        "Skill set {name} already has a different version of {skill_name}. Remove that member first."
+                    ),
+                    format!("技能集 {name} 已有 {skill_name} 的另一个版本。请先移除该成员。"),
+                )
+            );
+            existing_names.insert(skill_name.clone());
+        }
+
+        let mut additions = BTreeMap::new();
+        let mut staged = Vec::new();
+        for (skill_name, install) in &prepared {
+            if existing_names.contains(skill_name) {
+                continue;
+            }
+            if let Some(variant) = self
+                .variants(Some(skill_name))?
+                .into_iter()
+                .find(|variant| variant.digest == Some(install.digest))
+            {
+                additions.insert(skill_name.clone(), variant.id);
+                continue;
+            }
+            let stage = self
+                .stage_variant(
+                    &install.source,
+                    skill_name,
+                    Shape::Directory,
+                    install.digest,
+                )
+                .with_localized(|| {
+                    Text::new(
+                        format!("Could not prepare {skill_name} for storage."),
+                        format!("无法为存储准备 {skill_name}。"),
+                    )
+                })?;
+            staged.push((skill_name.clone(), install.source.clone(), stage));
+        }
+
+        for (skill_name, origin, stage) in staged {
+            let variant = self
+                .register_variant(&origin, &skill_name, stage)
+                .with_localized(|| {
+                    Text::new(
+                        "The skill set was not changed. Packages already installed remain in the library.",
+                        "技能集未改变。已安装的软件包仍保留在资料库中。",
+                    )
+                })?;
+            additions.insert(skill_name, variant.id);
+        }
+
+        if current.is_none() || !additions.is_empty() {
+            self.write_skill_set_additions(name, &additions, current.is_none())
+                .with_localized(|| {
+                    Text::new(
+                        "The skill set was not changed. Packages already installed remain in the library.",
+                        "技能集未改变。已安装的软件包仍保留在资料库中。",
+                    )
+                })?;
+        }
+
+        let mut members = current.map_or_else(Vec::new, |set| set.members);
+        members.extend(
+            additions
+                .into_iter()
+                .map(|(skill_name, variant_id)| SkillSetMember {
+                    skill_name,
+                    variant_id,
+                }),
+        );
+        members.sort_by(|a, b| (&a.skill_name, &a.variant_id).cmp(&(&b.skill_name, &b.variant_id)));
+        Ok(SkillSet {
+            name: name.to_owned(),
+            members,
+        })
     }
 
     /// Migrates the selected installations, using each source's own package.

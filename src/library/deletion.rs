@@ -213,13 +213,27 @@ impl Library {
         ensure!(current == plan, changed());
         let mut report = Report::default();
         for link in &plan.links {
-            report.record_deletion(&link.path, self.remove_link(link));
+            report.record_journal_change(
+                &link.path,
+                self.remove_link(link),
+                Text::new(
+                    "Permanent deletion is awaiting staging cleanup",
+                    "永久删除仍在等待清理暂存文件",
+                ),
+            );
             if !report.notes.is_empty() {
                 break;
             }
         }
         if report.notes.is_empty() {
-            report.record_deletion(&plan.location.path, self.remove_package(&plan));
+            report.record_journal_change(
+                &plan.location.path,
+                self.remove_package(&plan),
+                Text::new(
+                    "Permanent deletion is awaiting staging cleanup",
+                    "永久删除仍在等待清理暂存文件",
+                ),
+            );
         }
         if !report.notes.is_empty() {
             report.notes.extend(
@@ -269,6 +283,7 @@ impl Library {
                 DeleteTarget::Variant(id) => {
                     tx.execute("DELETE FROM deployments WHERE variant = ?", [id])?;
                     tx.execute("INSERT INTO deleted_variants (id) VALUES (?)", [id])?;
+                    tx.execute("DELETE FROM skill_set_members WHERE variant_id = ?", [id])?;
                 }
                 DeleteTarget::Source(_) => {
                     tx.execute(
@@ -300,30 +315,6 @@ impl Library {
                 record(tx)
             },
         )
-    }
-}
-
-impl Report {
-    /// Adds a deletion outcome to the report, distinguishing a still-pending
-    /// staging cleanup from a real failure.
-    fn record_deletion(&mut self, path: &Path, result: Result<ChangeOutcome>) {
-        match result {
-            Ok(ChangeOutcome::Complete) => self.changed += 1,
-            Ok(ChangeOutcome::CleanupPending { staging, error }) => {
-                self.changed += 1;
-                self.pending_cleanup.push(Diagnostic {
-                    path: staging,
-                    message: Text::from_error(&error).prefixed(Text::new(
-                        "Permanent deletion is awaiting staging cleanup",
-                        "永久删除仍在等待清理暂存文件",
-                    )),
-                });
-            }
-            Err(error) => self.notes.push(Diagnostic {
-                path: path.to_owned(),
-                message: Text::from_error(&error),
-            }),
-        }
     }
 }
 

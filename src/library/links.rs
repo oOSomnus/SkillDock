@@ -22,7 +22,9 @@ use crate::{
     package,
 };
 
-use super::{Entry, Library, Report, SkillGroup, Snapshot, Variant, guard_root, record_deployment};
+use super::{
+    Entry, Library, Report, SkillGroup, SkillSet, Snapshot, Variant, guard_root, record_deployment,
+};
 
 /// One planned link update.
 #[derive(Clone, Debug)]
@@ -107,9 +109,15 @@ impl Library {
             ..Report::default()
         };
         for change in plan.changes {
-            report.attempt(change.path.clone(), || {
-                self.apply_link(&change, &scan, aliases.get(&change.path))
-            });
+            let result = self.apply_link(&change, &scan, aliases.get(&change.path));
+            report.record_journal_change(
+                &change.path,
+                result,
+                Text::new(
+                    "Deployment is awaiting staging cleanup",
+                    "部署变更仍在等待清理暂存文件",
+                ),
+            );
         }
         Ok(report)
     }
@@ -129,7 +137,7 @@ impl Library {
         change: &LinkChange,
         scan: &Scan,
         alias_readers: Option<&BTreeSet<String>>,
-    ) -> Result<()> {
+    ) -> Result<journal::ChangeOutcome> {
         let root = scan
             .roots
             .iter()
@@ -232,8 +240,8 @@ impl Library {
                 Ok(())
             },
         )
-        .map(|_| ())
     }
+
     /// Verifies that `path` is still the managed link recorded for `variant`
     /// and `shape`.
     pub(super) fn check_managed(&self, path: &Path, variant: &str, shape: Shape) -> Result<()> {
@@ -286,7 +294,12 @@ impl Snapshot {
         let plan = if enable {
             self.plan_enabling(group, variant, targets)
         } else {
-            self.plan_disabling(group, Some(variant_id), targets.iter().map(String::as_str))
+            self.plan_disabling(
+                group,
+                Some(variant_id),
+                targets.iter().map(String::as_str),
+                true,
+            )
         };
         plan.with_affected_readers(&self.scan)
     }
@@ -311,7 +324,7 @@ impl Snapshot {
             let group_plan = if enable {
                 self.plan_bulk_enabling(group, targets)
             } else {
-                self.plan_disabling(group, None, targets.iter().map(String::as_str))
+                self.plan_disabling(group, None, targets.iter().map(String::as_str), true)
             };
             plan.changes.extend(group_plan.changes);
             plan.notes
@@ -321,6 +334,86 @@ impl Snapshot {
                 }));
         }
         plan.with_affected_readers(&self.scan)
+    }
+
+    /// Plans one requested state for exactly the versions a set chose.
+    ///
+    /// Unlike name-based bulk deployment, a set never substitutes another
+    /// version for a member the library no longer exposes.
+    pub fn plan_skill_set_links(
+        &self,
+        set: &SkillSet,
+        targets: &[String],
+        enable: bool,
+    ) -> Result<LinkPlan> {
+        ensure!(
+            !set.members.is_empty(),
+            Text::new(
+                format!("Skill set {} has no members.", set.name),
+                format!("技能集 {} 没有成员。", set.name),
+            )
+        );
+        let mut plan = LinkPlan::default();
+        for member in &set.members {
+            let group = self
+                .groups
+                .iter()
+                .find(|group| group.name == member.skill_name)
+                .localized(Text::new(
+                    format!(
+                        "Skill set {} contains {}, but that skill is not visible. Rescan and try again.",
+                        set.name, member.skill_name
+                    ),
+                    format!(
+                        "技能集 {} 包含 {}，但该技能当前不可见。请刷新后重试。",
+                        set.name, member.skill_name
+                    ),
+                ))?;
+            let variant = group
+                .variants
+                .iter()
+                .find(|variant| variant.id == member.variant_id)
+                .localized(Text::new(
+                    format!(
+                        "Skill set {} contains {} with version {}, but that version is not visible. Rescan and try again.",
+                        set.name, member.skill_name, member.variant_id
+                    ),
+                    format!(
+                        "技能集 {} 包含 {} 的版本 {}，但该版本当前不可见。请刷新后重试。",
+                        set.name, member.skill_name, member.variant_id
+                    ),
+                ))?;
+            let member_plan = if enable {
+                if variant.digest.is_none() {
+                    plan.notes.push(Diagnostic {
+                        path: PathBuf::new(),
+                        message: Text::new(
+                            "This library version is unreadable and cannot be enabled.",
+                            "此资料库版本无法读取，不能启用。",
+                        )
+                        .prefixed(Text::plain(member.skill_name.clone())),
+                    });
+                    continue;
+                }
+                self.plan_enabling(group, variant, targets)
+            } else {
+                self.plan_disabling(
+                    group,
+                    Some(member.variant_id.as_str()),
+                    targets.iter().map(String::as_str),
+                    false,
+                )
+            };
+            plan.changes.extend(member_plan.changes);
+            plan.notes
+                .extend(member_plan.notes.into_iter().map(|mut note| {
+                    note.message = note
+                        .message
+                        .prefixed(Text::plain(member.skill_name.clone()));
+                    note
+                }));
+        }
+        Ok(plan.with_affected_readers(&self.scan))
     }
 
     /// Resolves enabled/disabled state for a bulk enable request.
@@ -546,20 +639,23 @@ impl Snapshot {
             .iter()
             .find(|group| group.name == name)
             .map_or_else(LinkPlan::default, |group| {
-                self.plan_disabling(group, None, std::iter::once(target))
+                self.plan_disabling(group, None, std::iter::once(target), true)
                     .with_affected_readers(&self.scan)
             })
     }
 
     /// Plans disabling links for a skill, optionally restricted to one variant.
     ///
-    /// A tool that still reads an unmanaged external copy produces a note:
-    /// disabling the managed link would not remove what the tool sees.
+    /// A tool that still reads an unmanaged external copy produces a note
+    /// when `warn_external` is set: disabling the managed link would not
+    /// remove what the tool sees. A set request passes `false` because that
+    /// copy is outside the saved versions it asked to remove.
     fn plan_disabling<'a>(
         &self,
         group: &SkillGroup,
         variant_id: Option<&str>,
         targets: impl IntoIterator<Item = &'a str>,
+        warn_external: bool,
     ) -> LinkPlan {
         let mut plan = LinkPlan::default();
         let mut changes = BTreeMap::new();
@@ -581,7 +677,8 @@ impl Snapshot {
                             changes.insert(entry.source.path.clone(), change);
                         }
                     }
-                } else if entry.source.target.is_some()
+                } else if warn_external
+                    && entry.source.target.is_some()
                     && entry.source.readers.iter().any(|reader| reader == target)
                 {
                     external = true;
