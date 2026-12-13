@@ -15,7 +15,7 @@ use skilldock::{
     i18n::Language,
     library::{
         Choice, DeleteTarget, Entry, Library, LinkPlan, PackageContents, PackageItemKind,
-        PackageSource, Report, Snapshot,
+        PackageSource, Report, SkillSet, Snapshot,
     },
 };
 
@@ -37,6 +37,13 @@ enum Action {
     ToolsAdd,
     DeployEnable,
     DeployDisable,
+    SetList,
+    SetShow,
+    SetCreate,
+    SetInstall,
+    SetAdd,
+    SetRemove,
+    SetDelete,
     MigrateSuggested,
     MigrateSources,
     MigrateHistory,
@@ -138,17 +145,69 @@ static TOOLS: [Command; 2] = [
 static DEPLOY: [Command; 2] = [
     leaf(
         "enable",
-        "Link a version or skill names into tools.",
-        "skilldock deploy enable [--apply <token>] [--] variant <version-id> <target>\nskilldock deploy enable [--apply <token>] [--] skills <target> <skill-name>...",
-        "<target> is `all` or `tool <tool-name>`.\nWithout --apply, prints link rows and a confirm token when changes are possible;\nwarnings go to stderr. Apply with the printed token after reviewing.\nBulk enable only chooses a single readable version and reports ambiguity instead of guessing.",
+        "Link a version, set, or skill names into tools.",
+        "skilldock deploy enable [--apply <token>] [--] variant <version-id> <target>\nskilldock deploy enable [--apply <token>] [--] set <name> <target>\nskilldock deploy enable [--apply <token>] [--] skills <target> <skill-name>...",
+        "<target> is `all` or `tool <tool-name>`.\nWithout --apply, prints link rows and a confirm token when changes are possible;\nwarnings go to stderr. Apply with the printed token after reviewing.\nA set deploys exactly the versions it stores. Bulk enable only chooses a single readable version and reports ambiguity instead of guessing.",
         Action::DeployEnable,
     ),
     leaf(
         "disable",
         "Remove managed links from tools.",
-        "skilldock deploy disable [--apply <token>] [--] variant <version-id> <target>\nskilldock deploy disable [--apply <token>] [--] skills <target> <skill-name>...",
-        "<target> is `all` or `tool <tool-name>`.\nWithout --apply, prints link rows and a confirm token when changes are possible;\nwarnings go to stderr. Disabling keeps the library copy.",
+        "skilldock deploy disable [--apply <token>] [--] variant <version-id> <target>\nskilldock deploy disable [--apply <token>] [--] set <name> <target>\nskilldock deploy disable [--apply <token>] [--] skills <target> <skill-name>...",
+        "<target> is `all` or `tool <tool-name>`.\nWithout --apply, prints link rows and a confirm token when changes are possible;\nwarnings go to stderr. Disabling keeps the library copy. A set only removes links that still point at its stored versions.",
         Action::DeployDisable,
+    ),
+];
+
+static SETS: [Command; 7] = [
+    leaf(
+        "list",
+        "List skill sets and their member counts.",
+        "skilldock set list",
+        "Prints one `set` row per skill set with its name and member count.",
+        Action::SetList,
+    ),
+    leaf(
+        "show",
+        "Show the versions a skill set stores.",
+        "skilldock set show [--] <name>",
+        "Prints the `set` row, then one `member` row per skill name and version ID.",
+        Action::SetShow,
+    ),
+    leaf(
+        "create",
+        "Create an empty skill set.",
+        "skilldock set create [--] <name>",
+        "Creates a skill set with no members. Names use lowercase letters, digits and\nsingle interior hyphens (1–64 bytes).",
+        Action::SetCreate,
+    ),
+    leaf(
+        "install",
+        "Install local packages into a skill set.",
+        "skilldock set install [--] <name> <directory>...",
+        "Installs each local package directory into the library and adds its chosen\nversion to the skill set, creating the set when needed. Sources and tool links\nstay unchanged. Installing the same package again reuses its version.",
+        Action::SetInstall,
+    ),
+    leaf(
+        "add",
+        "Add installed versions to a skill set.",
+        "skilldock set add [--] <name> <version-id>...",
+        "Adds the exact library versions listed. Find IDs with `skilldock show <skill-name>`.\nA skill name can appear once in a set; adding another version is refused until\nthe existing member is removed.",
+        Action::SetAdd,
+    ),
+    leaf(
+        "remove",
+        "Remove skills from a skill set.",
+        "skilldock set remove [--] <name> <skill-name>...",
+        "Removes members by skill name. Skills, library versions, and tool links stay\nunchanged. Removing the last member leaves an empty set.",
+        Action::SetRemove,
+    ),
+    leaf(
+        "delete",
+        "Delete a skill set without touching its skills.",
+        "skilldock set delete [--] <name>",
+        "Deletes the set and its member records. Library versions, skill files, and\ntool links stay unchanged.",
+        Action::SetDelete,
     ),
 ];
 
@@ -190,7 +249,7 @@ static MIGRATE: [Command; 5] = [
     ),
 ];
 
-static ROOT: [Command; 10] = [
+static ROOT: [Command; 11] = [
     leaf(
         "status",
         "Show first-run state and pending migrations.",
@@ -245,6 +304,12 @@ static ROOT: [Command; 10] = [
         &DEPLOY,
     ),
     group(
+        "set",
+        "Manage named groups of library versions.",
+        "skilldock set <command> [arguments]",
+        &SETS,
+    ),
+    group(
         "migrate",
         "Migrate discovered skills; inspect or restore backups.",
         "skilldock migrate <command> [arguments]",
@@ -254,7 +319,7 @@ static ROOT: [Command; 10] = [
         "delete",
         "Preview or permanently delete a version or source.",
         "skilldock delete [--apply <token>] [--] variant <version-id>\nskilldock delete [--apply <token>] [--] source <absolute-source>",
-        "Deletes a library version and its managed links, or one unmanaged source.\nManaged links to a source must be disabled first. Migration backups are not removed.\nDeletion is permanent; disabling links keeps library content.\nWithout --apply, previews rows and prints a confirm token.",
+        "Deletes a library version and its managed links, or one unmanaged source.\nManaged links to a source must be disabled first. A deleted library version is\nalso removed from every skill set. Migration backups are not removed.\nDeletion is permanent; disabling links keeps library content.\nWithout --apply, previews rows and prints a confirm token.",
         Action::Delete,
     ),
 ];
@@ -329,6 +394,16 @@ fn run_leaf(command: &Command, args: Vec<OsString>) -> Result<()> {
         Action::DeployEnable | Action::DeployDisable => {
             command_deploy(command, action == Action::DeployEnable, args)
         }
+        Action::SetList => {
+            require_no_operands(command, parse_operands(command, args)?)?;
+            command_set_list()
+        }
+        Action::SetShow => command_set_show(command, parse_operands(command, args)?),
+        Action::SetCreate => command_set_create(command, parse_operands(command, args)?),
+        Action::SetInstall => command_set_install(command, args),
+        Action::SetAdd => command_set_add(command, parse_operands(command, args)?),
+        Action::SetRemove => command_set_remove(command, parse_operands(command, args)?),
+        Action::SetDelete => command_set_delete(command, parse_operands(command, args)?),
         Action::MigrateSuggested | Action::MigrateSources => {
             command_migrate(command, action == Action::MigrateSuggested, args)
         }
@@ -712,6 +787,121 @@ fn command_show(command: &Command, operands: Vec<OsString>) -> Result<()> {
     Ok(())
 }
 
+fn print_skill_set(set: &SkillSet) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(
+        stdout,
+        "set\t{}\t{}",
+        escaped_name(&set.name),
+        set.members.len()
+    )?;
+    for member in &set.members {
+        writeln!(
+            stdout,
+            "member\t{}\t{}",
+            escaped_name(&member.skill_name),
+            member.variant_id
+        )?;
+    }
+    Ok(())
+}
+
+fn command_set_list() -> Result<()> {
+    let library = open()?;
+    let mut stdout = io::stdout().lock();
+    for (name, count) in library.skill_sets()? {
+        writeln!(stdout, "set\t{}\t{count}", escaped_name(&name))?;
+    }
+    Ok(())
+}
+
+fn command_set_show(command: &Command, operands: Vec<OsString>) -> Result<()> {
+    if operands.len() != 1 {
+        return Err(syntax(command, "Expected one skill set name."));
+    }
+    let name = utf8_operand(command, &operands[0], "The skill set name")?;
+    let library = open()?;
+    print_skill_set(&library.skill_set(&name)?)
+}
+
+fn command_set_create(command: &Command, operands: Vec<OsString>) -> Result<()> {
+    if operands.len() != 1 {
+        return Err(syntax(command, "Expected one skill set name."));
+    }
+    let name = utf8_operand(command, &operands[0], "The skill set name")?;
+    let mut library = open()?;
+    let set = library.create_skill_set(&name)?;
+    print_skill_set(&set)
+}
+
+fn command_set_install(command: &Command, args: Vec<OsString>) -> Result<()> {
+    let mut operands = parse_operands(command, args)?.into_iter();
+    let Some(name) = operands.next() else {
+        return Err(syntax(
+            command,
+            "Expected a skill set name and at least one skill directory.",
+        ));
+    };
+    let name = utf8_operand(command, &name, "The skill set name")?;
+    let directories = operands.map(PathBuf::from).collect::<Vec<_>>();
+    if directories.is_empty() {
+        return Err(syntax(command, "Expected at least one skill directory."));
+    }
+    let mut library = open()?;
+    let set = library.install_skill_set(&name, &directories)?;
+    print_skill_set(&set)
+}
+
+fn command_set_add(command: &Command, operands: Vec<OsString>) -> Result<()> {
+    let mut operands = operands.into_iter();
+    let Some(name) = operands.next() else {
+        return Err(syntax(
+            command,
+            "Expected a skill set name and at least one version ID.",
+        ));
+    };
+    let name = utf8_operand(command, &name, "The skill set name")?;
+    let variant_ids = operands
+        .map(|value| utf8_operand(command, &value, "The version ID"))
+        .collect::<Result<Vec<_>>>()?;
+    if variant_ids.is_empty() {
+        return Err(syntax(command, "Expected at least one version ID."));
+    }
+    let mut library = open()?;
+    let set = library.add_skill_set_members(&name, &variant_ids)?;
+    print_skill_set(&set)
+}
+
+fn command_set_remove(command: &Command, operands: Vec<OsString>) -> Result<()> {
+    let mut operands = operands.into_iter();
+    let Some(name) = operands.next() else {
+        return Err(syntax(
+            command,
+            "Expected a skill set name and at least one skill name.",
+        ));
+    };
+    let name = utf8_operand(command, &name, "The skill set name")?;
+    let skill_names = operands
+        .map(|value| utf8_operand(command, &value, "The skill name"))
+        .collect::<Result<Vec<_>>>()?;
+    if skill_names.is_empty() {
+        return Err(syntax(command, "Expected at least one skill name."));
+    }
+    let mut library = open()?;
+    let set = library.remove_skill_set_members(&name, &skill_names)?;
+    print_skill_set(&set)
+}
+
+fn command_set_delete(command: &Command, operands: Vec<OsString>) -> Result<()> {
+    if operands.len() != 1 {
+        return Err(syntax(command, "Expected one skill set name."));
+    }
+    let name = utf8_operand(command, &operands[0], "The skill set name")?;
+    open()?.delete_skill_set(&name)?;
+    println!("deleted\t{}", escaped_name(&name));
+    Ok(())
+}
+
 fn command_install(command: &Command, args: Vec<OsString>) -> Result<()> {
     let mut args = args.into_iter();
     let directory = match args.next() {
@@ -948,6 +1138,7 @@ fn read_stdin_text(command: &Command) -> Result<String> {
 
 enum DeploySelection {
     Variant(String),
+    Set(String),
     Skills(Vec<String>),
 }
 
@@ -959,7 +1150,7 @@ fn parse_deploy(
     if operands.len() < 2 {
         return Err(syntax(
             command,
-            "Expected `variant <version-id>` or `skills` with a target.",
+            "Expected `variant <version-id>`, `set <name>`, or `skills` with a target.",
         ));
     }
     let (selection, index) = match operands[0].to_str() {
@@ -967,11 +1158,15 @@ fn parse_deploy(
             DeploySelection::Variant(utf8_operand(command, &operands[1], "The version ID")?),
             2,
         ),
+        Some("set") => (
+            DeploySelection::Set(utf8_operand(command, &operands[1], "The skill set name")?),
+            2,
+        ),
         Some("skills") => (DeploySelection::Skills(Vec::new()), 1),
         _ => {
             return Err(syntax(
                 command,
-                "Expected `variant <version-id>` or `skills`.",
+                "Expected `variant <version-id>`, `set <name>`, or `skills`.",
             ));
         }
     };
@@ -991,23 +1186,36 @@ fn parse_deploy(
         }
         _ => return Err(syntax(command, "Expected `all` or `tool <tool-name>`.")),
     };
-    if let DeploySelection::Variant(id) = selection {
-        if operands.len() != names_start {
-            return Err(syntax(
-                command,
-                "Expected a version ID followed by one target.",
-            ));
+    match selection {
+        DeploySelection::Variant(id) => {
+            if operands.len() != names_start {
+                return Err(syntax(
+                    command,
+                    "Expected a version ID followed by one target.",
+                ));
+            }
+            Ok((apply, DeploySelection::Variant(id), tool))
         }
-        return Ok((apply, DeploySelection::Variant(id), tool));
+        DeploySelection::Set(name) => {
+            if operands.len() != names_start {
+                return Err(syntax(
+                    command,
+                    "Expected a skill set name followed by one target.",
+                ));
+            }
+            Ok((apply, DeploySelection::Set(name), tool))
+        }
+        DeploySelection::Skills(_) => {
+            if operands.len() == names_start {
+                return Err(syntax(command, "Expected at least one skill name."));
+            }
+            let names = operands[names_start..]
+                .iter()
+                .map(|value| utf8_operand(command, value, "The skill name"))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((apply, DeploySelection::Skills(names), tool))
+        }
     }
-    if operands.len() == names_start {
-        return Err(syntax(command, "Expected at least one skill name."));
-    }
-    let names = operands[names_start..]
-        .iter()
-        .map(|value| utf8_operand(command, value, "The skill name"))
-        .collect::<Result<Vec<_>>>()?;
-    Ok((apply, DeploySelection::Skills(names), tool))
 }
 
 fn command_deploy(command: &Command, enable: bool, args: Vec<OsString>) -> Result<()> {
@@ -1036,7 +1244,7 @@ fn command_deploy(command: &Command, enable: bool, args: Vec<OsString>) -> Resul
             targets
         }
     };
-    let (plan, evidence) = match selection {
+    let (plan, evidence): (LinkPlan, Box<dyn Debug>) = match selection {
         DeploySelection::Variant(id) => {
             let Some(group) = snapshot
                 .groups
@@ -1055,8 +1263,13 @@ fn command_deploy(command: &Command, enable: bool, args: Vec<OsString>) -> Resul
             }
             (
                 snapshot.plan_links(&group.name, &id, &targets, enable),
-                vec![(variant.id.clone(), variant.digest)],
+                Box::new(vec![(variant.id.clone(), variant.digest)]),
             )
+        }
+        DeploySelection::Set(name) => {
+            let set = library.skill_set(&name)?;
+            let plan = snapshot.plan_skill_set_links(&set, &targets, enable)?;
+            (plan, Box::new((set, targets)))
         }
         DeploySelection::Skills(names) => {
             let names: BTreeSet<String> = names.into_iter().collect();
@@ -1076,7 +1289,10 @@ fn command_deploy(command: &Command, enable: bool, args: Vec<OsString>) -> Resul
                     );
                 }
             }
-            (snapshot.plan_bulk_links(&names, &targets, enable), evidence)
+            (
+                snapshot.plan_bulk_links(&names, &targets, enable),
+                Box::new(evidence),
+            )
         }
     };
     let operation = if enable {
@@ -1101,7 +1317,7 @@ fn finish_link_plan(
     mut library: Library,
     operation: &str,
     plan: LinkPlan,
-    evidence: Vec<(String, Option<blake3::Hash>)>,
+    evidence: impl Debug,
     apply: Option<blake3::Hash>,
 ) -> Result<()> {
     let token = confirm_token(&library, operation, &(&plan, &evidence));

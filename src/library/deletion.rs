@@ -269,6 +269,7 @@ impl Library {
                 DeleteTarget::Variant(id) => {
                     tx.execute("DELETE FROM deployments WHERE variant = ?", [id])?;
                     tx.execute("INSERT INTO deleted_variants (id) VALUES (?)", [id])?;
+                    tx.execute("DELETE FROM skill_set_members WHERE variant_id = ?", [id])?;
                 }
                 DeleteTarget::Source(_) => {
                     tx.execute(

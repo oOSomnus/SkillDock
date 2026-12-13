@@ -2,7 +2,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::Write,
-    os::unix::ffi::OsStrExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::Path,
     process::{Command, Output, Stdio},
     time::Instant,
@@ -95,6 +95,33 @@ fn document(name: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: Example skill\n---\n\n# {body}\n")
 }
 
+/// Reads the leading `set` row from a successful set command.
+fn set_summary(output: &Output) -> (String, usize) {
+    let line = stdout(output).lines().next().expect("set row").to_owned();
+    let mut parts = line.split('\t');
+    assert_eq!(parts.next(), Some("set"));
+    let name = parts.next().expect("set name").to_owned();
+    let count = parts.next().expect("member count").parse().expect("count");
+    assert_eq!(parts.next(), None);
+    (name, count)
+}
+
+/// Reads `member` rows from a successful set command.
+fn set_members(output: &Output) -> Vec<(String, String)> {
+    stdout(output)
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let mut parts = line.split('\t');
+            assert_eq!(parts.next(), Some("member"));
+            let name = parts.next().expect("member name").to_owned();
+            let id = parts.next().expect("member id").to_owned();
+            assert_eq!(parts.next(), None);
+            (name, id)
+        })
+        .collect()
+}
+
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
@@ -108,6 +135,7 @@ fn progressive_help_is_scoped_and_headless() -> Result<()> {
     assert!(root.status.success());
     let root = stdout(&root);
     assert!(root.contains("deploy"));
+    assert!(root.contains("\n  set "));
     assert!(!root.contains("enable"));
     assert!(!root.contains("<version-id>"));
 
@@ -123,6 +151,7 @@ fn progressive_help_is_scoped_and_headless() -> Result<()> {
     let leaf_text = stdout(&leaf);
     assert!(leaf_text.contains("--apply <token>"));
     assert!(leaf_text.contains("variant <version-id>"));
+    assert!(leaf_text.contains("set <name> <target>"));
     assert!(leaf_text.contains("skills <target>"));
     assert!(!leaf_text.contains("skilldock deploy disable"));
 
@@ -133,6 +162,32 @@ fn progressive_help_is_scoped_and_headless() -> Result<()> {
     );
     assert_eq!(stdout(&run(&home, ["help", "deploy"])), group_text);
 
+    let set_group = run(&home, ["set", "-h"]);
+    assert!(set_group.status.success());
+    let set_group_text = stdout(&set_group);
+    for command in [
+        "list", "show", "create", "install", "add", "remove", "delete",
+    ] {
+        assert!(
+            set_group_text.contains(&format!("\n  {command} ")),
+            "{command} missing from set help"
+        );
+    }
+    assert!(!set_group_text.contains("<version-id>"));
+
+    let set_leaf = run(&home, ["set", "install", "-h"]);
+    assert!(set_leaf.status.success());
+    let set_leaf_text = stdout(&set_leaf);
+    assert!(set_leaf_text.contains("set install [--] <name> <directory>..."));
+    assert_eq!(
+        stdout(&run(&home, ["help", "set", "install"])),
+        set_leaf_text
+    );
+    assert_eq!(
+        stdout(&run(&home, ["set", "install", "--help"])),
+        set_leaf_text
+    );
+
     let paths: &[&[&str]] = &[
         &["status"],
         &["list"],
@@ -142,6 +197,7 @@ fn progressive_help_is_scoped_and_headless() -> Result<()> {
         &["files"],
         &["tools"],
         &["deploy"],
+        &["set"],
         &["migrate"],
         &["delete"],
         &["files", "list"],
@@ -152,6 +208,13 @@ fn progressive_help_is_scoped_and_headless() -> Result<()> {
         &["tools", "add"],
         &["deploy", "enable"],
         &["deploy", "disable"],
+        &["set", "list"],
+        &["set", "show"],
+        &["set", "create"],
+        &["set", "install"],
+        &["set", "add"],
+        &["set", "remove"],
+        &["set", "delete"],
         &["migrate", "suggested"],
         &["migrate", "sources"],
         &["migrate", "history"],
@@ -1218,6 +1281,820 @@ fn reinstall_reuses_only_a_matching_visible_version() -> Result<()> {
     assert_eq!(after.groups[0].variants.len(), 2);
     assert_eq!(after.groups[0].variants[1].id, visible);
     assert_eq!(format!("{after:?}"), format!("{:?}", library.snapshot()?));
+    Ok(())
+}
+
+#[test]
+fn skill_set_install_preflights_and_reuses_local_packages() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let first = dir.path().join("first pack");
+    let second = dir.path().join(OsString::from_vec(b"second-\xff".to_vec()));
+    let missing = dir.path().join("missing package");
+    skill(&first, "alpha", "Alpha package")?;
+    skill(&second, "beta", "Beta package")?;
+    fs::create_dir_all(&missing)?;
+
+    let (name, alpha) = identity(&run(
+        &home,
+        vec![
+            OsString::from("install"),
+            OsString::from("--"),
+            first.as_os_str().to_owned(),
+        ],
+    ))?;
+    assert_eq!(name, "alpha");
+
+    // Simulate an index created before skill sets existed.
+    let environment = Environment::under(home.clone(), None);
+    let database = rusqlite::Connection::open(environment.data.join("library.sqlite3"))?;
+    database.execute_batch("DROP TABLE skill_set_members; DROP TABLE skill_sets;")?;
+    drop(database);
+
+    let failed = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("install"),
+            OsString::from("gstack"),
+            second.as_os_str().to_owned(),
+            missing.as_os_str().to_owned(),
+        ],
+    );
+    assert!(!failed.status.success());
+    assert!(stdout(&failed).is_empty());
+    let list = run(&home, ["set", "list"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    assert!(stdout(&list).is_empty());
+    let absent = run(&home, ["show", "beta"]);
+    assert!(!absent.status.success());
+    assert!(stderr(&absent).contains("No skill named beta"));
+
+    let gamma_one = dir.path().join("gamma one");
+    let gamma_two = dir.path().join("gamma two");
+    skill(&gamma_one, "gamma", "One")?;
+    skill(&gamma_two, "gamma", "Two")?;
+    let conflict = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("install"),
+            OsString::from("gstack"),
+            gamma_one.as_os_str().to_owned(),
+            gamma_two.as_os_str().to_owned(),
+        ],
+    );
+    assert!(!conflict.status.success());
+    assert!(stdout(&conflict).is_empty());
+    assert!(stderr(&conflict).contains("Multiple versions of gamma"));
+    assert!(!run(&home, ["show", "gamma"]).status.success());
+
+    let install = || {
+        run(
+            &home,
+            vec![
+                OsString::from("set"),
+                OsString::from("install"),
+                OsString::from("gstack"),
+                second.as_os_str().to_owned(),
+                first.as_os_str().to_owned(),
+                first.as_os_str().to_owned(),
+            ],
+        )
+    };
+    let created = install();
+    assert!(created.status.success(), "{}", stderr(&created));
+    assert_eq!(set_summary(&created), ("gstack".to_owned(), 2));
+    let members = set_members(&created);
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0], ("alpha".to_owned(), alpha.clone()));
+    assert_eq!(members[1].0, "beta");
+    let beta = members[1].1.clone();
+    uuid::Uuid::parse_str(&beta)?;
+
+    for (skill_name, id) in [("alpha", alpha.as_str()), ("beta", beta.as_str())] {
+        assert!(
+            environment
+                .data
+                .join("skills")
+                .join(id)
+                .join(skill_name)
+                .join("references/note.md")
+                .is_file()
+        );
+    }
+    assert!(first.join("references/note.md").is_file());
+    assert!(second.join("references/note.md").is_file());
+    assert!(!is_symlink(&home.join(".agents/skills/alpha")));
+    assert!(!home.join(".codex").exists());
+
+    let repeated = install();
+    assert!(repeated.status.success(), "{}", stderr(&repeated));
+    assert_eq!(stdout(&repeated), stdout(&created));
+
+    let alpha_other = dir.path().join("alpha other");
+    skill(&alpha_other, "alpha", "Different alpha")?;
+    let expand = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("install"),
+            OsString::from("gstack"),
+            alpha_other.as_os_str().to_owned(),
+        ],
+    );
+    assert!(!expand.status.success());
+    assert!(stdout(&expand).is_empty());
+    assert!(stderr(&expand).contains("different version of alpha"));
+    let unchanged = run(&home, ["set", "show", "gstack"]);
+    assert!(unchanged.status.success(), "{}", stderr(&unchanged));
+    assert_eq!(stdout(&unchanged), stdout(&created));
+    let alpha_show = run(&home, ["show", "alpha"]);
+    assert!(alpha_show.status.success(), "{}", stderr(&alpha_show));
+    assert_eq!(
+        stdout(&alpha_show)
+            .lines()
+            .filter(|line| line.starts_with("variant\t"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_set_membership_survives_reopen_and_tracks_deletion() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::create_dir_all(home.join(".agents/skills"))?;
+    let alpha_source = dir.path().join("alpha");
+    let beta_source = dir.path().join("beta");
+    skill(&alpha_source, "alpha", "Alpha version")?;
+    skill(&beta_source, "beta", "Beta version")?;
+    let (_, alpha) = identity(&run(
+        &home,
+        vec![
+            OsString::from("install"),
+            OsString::from("--"),
+            alpha_source.as_os_str().to_owned(),
+        ],
+    ))?;
+    let (_, beta) = identity(&run(
+        &home,
+        vec![
+            OsString::from("install"),
+            OsString::from("--"),
+            beta_source.as_os_str().to_owned(),
+        ],
+    ))?;
+    let environment = Environment::under(home.clone(), None);
+
+    for name in ["one", "two", "three", "four"] {
+        let created = run(&home, ["set", "create", name]);
+        assert!(created.status.success(), "{}", stderr(&created));
+        assert_eq!(set_summary(&created), (name.to_owned(), 0));
+    }
+    let duplicate = run(&home, ["set", "create", "one"]);
+    assert!(!duplicate.status.success());
+    assert!(stdout(&duplicate).is_empty());
+    assert!(stderr(&duplicate).contains("already exists"));
+    let invalid = run(&home, ["set", "create", "Bad_Name"]);
+    assert!(!invalid.status.success());
+    assert!(stdout(&invalid).is_empty());
+    assert!(stderr(&invalid).contains("Invalid skill set name"));
+
+    let added = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("one"),
+            OsString::from(&alpha),
+        ],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    assert_eq!(set_summary(&added), ("one".to_owned(), 1));
+    assert_eq!(
+        set_members(&added),
+        vec![("alpha".to_owned(), alpha.clone())]
+    );
+    let one_text = stdout(&added);
+    let repeated = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("one"),
+            OsString::from(&alpha),
+        ],
+    );
+    assert!(repeated.status.success(), "{}", stderr(&repeated));
+    assert_eq!(stdout(&repeated), one_text);
+
+    let two = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("two"),
+            OsString::from(&alpha),
+            OsString::from(&beta),
+        ],
+    );
+    assert!(two.status.success(), "{}", stderr(&two));
+    assert_eq!(set_summary(&two), ("two".to_owned(), 2));
+    assert_eq!(
+        set_members(&two),
+        vec![
+            ("alpha".to_owned(), alpha.clone()),
+            ("beta".to_owned(), beta.clone())
+        ]
+    );
+    let three = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("three"),
+            OsString::from(&beta),
+            OsString::from(&alpha),
+        ],
+    );
+    assert!(three.status.success(), "{}", stderr(&three));
+    assert_eq!(set_summary(&three), ("three".to_owned(), 2));
+    assert_eq!(set_members(&three), set_members(&two));
+    let four = run(&home, ["set", "show", "four"]);
+    assert!(four.status.success(), "{}", stderr(&four));
+    assert_eq!(set_summary(&four), ("four".to_owned(), 0));
+    assert!(set_members(&four).is_empty());
+
+    let alpha_two_source = dir.path().join("alpha two");
+    skill(&alpha_two_source, "alpha", "Second alpha")?;
+    let (_, alpha_two) = identity(&run(
+        &home,
+        vec![
+            OsString::from("install"),
+            OsString::from("--"),
+            alpha_two_source.as_os_str().to_owned(),
+        ],
+    ))?;
+    assert_ne!(alpha, alpha_two);
+    let conflict = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("one"),
+            OsString::from(&alpha_two),
+        ],
+    );
+    assert!(!conflict.status.success());
+    assert!(stdout(&conflict).is_empty());
+    assert!(stderr(&conflict).contains("different version of alpha"));
+    assert_eq!(stdout(&run(&home, ["set", "show", "one"])), one_text);
+
+    let unknown = "00000000-0000-0000-0000-000000000000";
+    let failed = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("four"),
+            OsString::from(&beta),
+            OsString::from(unknown),
+        ],
+    );
+    assert!(!failed.status.success());
+    assert!(stdout(&failed).is_empty());
+    assert!(stderr(&failed).contains("No usable library version"));
+    let four = run(&home, ["set", "show", "four"]);
+    assert!(four.status.success(), "{}", stderr(&four));
+    assert_eq!(set_summary(&four), ("four".to_owned(), 0));
+    assert!(set_members(&four).is_empty());
+
+    let seeded = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("four"),
+            OsString::from(&beta),
+        ],
+    );
+    assert!(seeded.status.success(), "{}", stderr(&seeded));
+    let failed = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("remove"),
+            OsString::from("four"),
+            OsString::from("beta"),
+            OsString::from("nope"),
+        ],
+    );
+    assert!(!failed.status.success());
+    assert!(stdout(&failed).is_empty());
+    assert!(
+        stderr(&failed).contains("has no member named nope"),
+        "{}",
+        stderr(&failed)
+    );
+    let four = run(&home, ["set", "show", "four"]);
+    assert!(four.status.success(), "{}", stderr(&four));
+    assert_eq!(set_summary(&four), ("four".to_owned(), 1));
+    assert_eq!(set_members(&four), vec![("beta".to_owned(), beta.clone())]);
+
+    let preview = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("variant"),
+            OsString::from(&alpha),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    let token = confirm(&preview);
+    let applied = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("--apply"),
+            OsString::from(&token),
+            OsString::from("--"),
+            OsString::from("variant"),
+            OsString::from(&alpha),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    assert!(stdout(&applied).contains("changed\t1"));
+    let link = home.join(".agents/skills/alpha");
+    let stored = environment.data.join("skills").join(&alpha).join("alpha");
+    assert!(is_symlink(&link));
+    assert!(stored.join("SKILL.md").is_file());
+
+    let removed = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("remove"),
+            OsString::from("three"),
+            OsString::from("alpha"),
+        ],
+    );
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    assert_eq!(set_summary(&removed), ("three".to_owned(), 1));
+    assert_eq!(
+        set_members(&removed),
+        vec![("beta".to_owned(), beta.clone())]
+    );
+    assert!(is_symlink(&link));
+    assert!(stored.is_dir());
+
+    let deleted = run(&home, ["set", "delete", "three"]);
+    assert!(deleted.status.success(), "{}", stderr(&deleted));
+    assert_eq!(stdout(&deleted), "deleted\tthree\n");
+    assert!(is_symlink(&link));
+    assert!(stored.is_dir());
+    let gone = run(&home, ["set", "show", "three"]);
+    assert!(!gone.status.success());
+    assert!(stderr(&gone).contains("No skill set named three"));
+
+    let preview = run(
+        &home,
+        vec![
+            OsString::from("delete"),
+            OsString::from("variant"),
+            OsString::from(&alpha),
+        ],
+    );
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    let token = confirm(&preview);
+    let deleted = run(
+        &home,
+        vec![
+            OsString::from("delete"),
+            OsString::from("variant"),
+            OsString::from("--apply"),
+            OsString::from(&token),
+            OsString::from("--"),
+            OsString::from(&alpha),
+        ],
+    );
+    assert!(deleted.status.success(), "{}", stderr(&deleted));
+    assert!(stdout(&deleted).contains("changed\t2"));
+    assert!(!is_symlink(&link));
+    assert!(!stored.exists());
+
+    let one = run(&home, ["set", "show", "one"]);
+    assert!(one.status.success(), "{}", stderr(&one));
+    assert_eq!(set_summary(&one), ("one".to_owned(), 0));
+    assert!(set_members(&one).is_empty());
+    let two = run(&home, ["set", "show", "two"]);
+    assert!(two.status.success(), "{}", stderr(&two));
+    assert_eq!(set_summary(&two), ("two".to_owned(), 1));
+    assert_eq!(set_members(&two), vec![("beta".to_owned(), beta.clone())]);
+    let alpha_show = run(&home, ["show", "alpha"]);
+    assert!(alpha_show.status.success(), "{}", stderr(&alpha_show));
+    assert_eq!(
+        stdout(&alpha_show)
+            .lines()
+            .filter(|line| line.starts_with("variant\t"))
+            .count(),
+        1
+    );
+
+    let refused = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("one"),
+            OsString::from(&alpha),
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(stdout(&refused).is_empty());
+    assert!(stderr(&refused).contains("No usable library version"));
+    let one = run(&home, ["set", "show", "one"]);
+    assert!(one.status.success(), "{}", stderr(&one));
+    assert_eq!(set_summary(&one), ("one".to_owned(), 0));
+    Ok(())
+}
+
+#[test]
+fn skill_set_deploy_pins_versions_and_rechecks_membership() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::create_dir_all(home.join(".agents/skills"))?;
+    let alpha_one_source = dir.path().join("alpha one");
+    let alpha_two_source = dir.path().join("alpha two");
+    let beta_source = dir.path().join("beta");
+    let gamma_source = dir.path().join("gamma");
+    skill(&alpha_one_source, "alpha", "First alpha")?;
+    skill(&alpha_two_source, "alpha", "Second alpha")?;
+    skill(&beta_source, "beta", "Beta")?;
+    skill(&gamma_source, "gamma", "Gamma")?;
+    let install = |source: &Path| -> Result<String> {
+        let (_, id) = identity(&run(
+            &home,
+            vec![
+                OsString::from("install"),
+                OsString::from("--"),
+                source.as_os_str().to_owned(),
+            ],
+        ))?;
+        Ok(id)
+    };
+    let alpha_one = install(&alpha_one_source)?;
+    let alpha_two = install(&alpha_two_source)?;
+    let beta = install(&beta_source)?;
+    let gamma = install(&gamma_source)?;
+    assert_ne!(alpha_one, alpha_two);
+    let environment = Environment::under(home.clone(), None);
+    let data = environment.data.canonicalize()?;
+    let alpha_link = home.join(".agents/skills/alpha");
+    let beta_link = home.join(".agents/skills/beta");
+    let gamma_link = home.join(".agents/skills/gamma");
+
+    let created = run(&home, ["set", "create", "gstack"]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    let added = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("gstack"),
+            OsString::from(&alpha_one),
+            OsString::from(&beta),
+        ],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+
+    let gamma_preview = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("variant"),
+            OsString::from(&gamma),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(gamma_preview.status.success(), "{}", stderr(&gamma_preview));
+    let token = confirm(&gamma_preview);
+    let gamma_applied = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("--apply"),
+            OsString::from(&token),
+            OsString::from("--"),
+            OsString::from("variant"),
+            OsString::from(&gamma),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(gamma_applied.status.success(), "{}", stderr(&gamma_applied));
+    assert!(is_symlink(&gamma_link));
+
+    let first = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("set"),
+            OsString::from("gstack"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(first.status.success(), "{}", stderr(&first));
+    let first_links: Vec<String> = stdout(&first)
+        .lines()
+        .filter(|line| line.starts_with("link\t"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(first_links.len(), 2);
+    let first_token = confirm(&first);
+    assert!(!is_symlink(&alpha_link));
+    assert!(!is_symlink(&beta_link));
+
+    let added = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("gstack"),
+            OsString::from(&gamma),
+        ],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    assert_eq!(set_summary(&added), ("gstack".to_owned(), 3));
+    let changed = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("set"),
+            OsString::from("gstack"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(changed.status.success(), "{}", stderr(&changed));
+    let changed_links: Vec<String> = stdout(&changed)
+        .lines()
+        .filter(|line| line.starts_with("link\t"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(changed_links, first_links);
+    let changed_token = confirm(&changed);
+    assert_ne!(changed_token, first_token);
+
+    let stale = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("--apply"),
+            OsString::from(&first_token),
+            OsString::from("--"),
+            OsString::from("set"),
+            OsString::from("gstack"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(!stale.status.success());
+    assert!(stderr(&stale).contains("Preview changed"));
+    assert!(!is_symlink(&alpha_link));
+    assert!(!is_symlink(&beta_link));
+
+    let applied = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("--apply"),
+            OsString::from(&changed_token),
+            OsString::from("--"),
+            OsString::from("set"),
+            OsString::from("gstack"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    assert!(stdout(&applied).contains("changed\t2"));
+    assert_eq!(
+        fs::read_link(&alpha_link)?,
+        data.join("skills").join(&alpha_one).join("alpha")
+    );
+    assert!(is_symlink(&beta_link));
+
+    let preview = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("variant"),
+            OsString::from(&alpha_two),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    let token = confirm(&preview);
+    let switched = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("--apply"),
+            OsString::from(&token),
+            OsString::from("--"),
+            OsString::from("variant"),
+            OsString::from(&alpha_two),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(switched.status.success(), "{}", stderr(&switched));
+    assert_eq!(
+        fs::read_link(&alpha_link)?,
+        data.join("skills").join(&alpha_two).join("alpha")
+    );
+
+    let disable = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("disable"),
+            OsString::from("set"),
+            OsString::from("gstack"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(disable.status.success(), "{}", stderr(&disable));
+    let disable_text = stdout(&disable);
+    let disable_links: Vec<&str> = disable_text
+        .lines()
+        .filter(|line| line.starts_with("link\t"))
+        .collect();
+    assert_eq!(disable_links.len(), 2);
+    let disable_token = confirm(&disable);
+    let disabled = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("disable"),
+            OsString::from("--apply"),
+            OsString::from(&disable_token),
+            OsString::from("--"),
+            OsString::from("set"),
+            OsString::from("gstack"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(disabled.status.success(), "{}", stderr(&disabled));
+    assert!(stdout(&disabled).contains("changed\t2"));
+    assert!(!is_symlink(&beta_link));
+    assert!(!is_symlink(&gamma_link));
+    assert_eq!(
+        fs::read_link(&alpha_link)?,
+        data.join("skills").join(&alpha_two).join("alpha")
+    );
+
+    let created = run(&home, ["set", "create", "empty"]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    let empty = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("set"),
+            OsString::from("empty"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(!empty.status.success());
+    assert!(stdout(&empty).is_empty());
+    assert!(stderr(&empty).contains("has no members"));
+    let unknown = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("set"),
+            OsString::from("nope"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(!unknown.status.success());
+    assert!(stdout(&unknown).is_empty());
+    assert!(stderr(&unknown).contains("No skill set named nope"));
+
+    let blocked_source = dir.path().join("blocked source");
+    let free_source = dir.path().join("free source");
+    skill(&blocked_source, "blocked", "Library blocked")?;
+    skill(&free_source, "free", "Free")?;
+    let blocked = install(&blocked_source)?;
+    let free = install(&free_source)?;
+    let external = home.join(".agents/skills/blocked");
+    skill(&external, "blocked", "External blocked")?;
+    let created = run(&home, ["set", "create", "mixed"]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    let added = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("mixed"),
+            OsString::from(&blocked),
+            OsString::from(&free),
+        ],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    let mixed = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("set"),
+            OsString::from("mixed"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(mixed.status.success(), "{}", stderr(&mixed));
+    assert!(stdout(&mixed).contains("link\tenable\tfree"));
+    assert!(!stdout(&mixed).contains("link\tenable\tblocked"));
+    assert!(stderr(&mixed).contains("already has an external skill"));
+    let mixed_token = confirm(&mixed);
+    let partial = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("--apply"),
+            OsString::from(&mixed_token),
+            OsString::from("--"),
+            OsString::from("set"),
+            OsString::from("mixed"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(!partial.status.success());
+    assert!(stdout(&partial).contains("changed\t1"));
+    assert!(stderr(&partial).contains("Some changes failed"));
+    assert!(!is_symlink(&external));
+    assert!(external.join("SKILL.md").is_file());
+    assert!(is_symlink(&home.join(".agents/skills/free")));
+
+    let all = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("set"),
+            OsString::from("gstack"),
+            OsString::from("all"),
+        ],
+    );
+    assert!(all.status.success(), "{}", stderr(&all));
+    assert!(stdout(&all).contains("link\t"));
+    confirm(&all);
+
+    let extra = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("enable"),
+            OsString::from("set"),
+            OsString::from("gstack"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+            OsString::from("extra"),
+        ],
+    );
+    assert!(!extra.status.success());
+    assert!(stdout(&extra).is_empty());
+    assert!(stderr(&extra).contains("Expected a skill set name followed by one target"));
     Ok(())
 }
 

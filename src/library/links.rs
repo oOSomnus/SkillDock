@@ -22,7 +22,9 @@ use crate::{
     package,
 };
 
-use super::{Entry, Library, Report, SkillGroup, Snapshot, Variant, guard_root, record_deployment};
+use super::{
+    Entry, Library, Report, SkillGroup, SkillSet, Snapshot, Variant, guard_root, record_deployment,
+};
 
 /// One planned link update.
 #[derive(Clone, Debug)]
@@ -321,6 +323,85 @@ impl Snapshot {
                 }));
         }
         plan.with_affected_readers(&self.scan)
+    }
+
+    /// Plans one requested state for exactly the versions a set chose.
+    ///
+    /// Unlike name-based bulk deployment, a set never substitutes another
+    /// version for a member the library no longer exposes.
+    pub fn plan_skill_set_links(
+        &self,
+        set: &SkillSet,
+        targets: &[String],
+        enable: bool,
+    ) -> Result<LinkPlan> {
+        ensure!(
+            !set.members.is_empty(),
+            Text::new(
+                format!("Skill set {} has no members.", set.name),
+                format!("技能集 {} 没有成员。", set.name),
+            )
+        );
+        let mut plan = LinkPlan::default();
+        for member in &set.members {
+            let group = self
+                .groups
+                .iter()
+                .find(|group| group.name == member.skill_name)
+                .localized(Text::new(
+                    format!(
+                        "Skill set {} contains {}, but that skill is not visible. Rescan and try again.",
+                        set.name, member.skill_name
+                    ),
+                    format!(
+                        "技能集 {} 包含 {}，但该技能当前不可见。请刷新后重试。",
+                        set.name, member.skill_name
+                    ),
+                ))?;
+            let variant = group
+                .variants
+                .iter()
+                .find(|variant| variant.id == member.variant_id)
+                .localized(Text::new(
+                    format!(
+                        "Skill set {} contains {} with version {}, but that version is not visible. Rescan and try again.",
+                        set.name, member.skill_name, member.variant_id
+                    ),
+                    format!(
+                        "技能集 {} 包含 {} 的版本 {}，但该版本当前不可见。请刷新后重试。",
+                        set.name, member.skill_name, member.variant_id
+                    ),
+                ))?;
+            let member_plan = if enable {
+                if variant.digest.is_none() {
+                    plan.notes.push(Diagnostic {
+                        path: PathBuf::new(),
+                        message: Text::new(
+                            "This library version is unreadable and cannot be enabled.",
+                            "此资料库版本无法读取，不能启用。",
+                        )
+                        .prefixed(Text::plain(member.skill_name.clone())),
+                    });
+                    continue;
+                }
+                self.plan_enabling(group, variant, targets)
+            } else {
+                self.plan_disabling(
+                    group,
+                    Some(member.variant_id.as_str()),
+                    targets.iter().map(String::as_str),
+                )
+            };
+            plan.changes.extend(member_plan.changes);
+            plan.notes
+                .extend(member_plan.notes.into_iter().map(|mut note| {
+                    note.message = note
+                        .message
+                        .prefixed(Text::plain(member.skill_name.clone()));
+                    note
+                }));
+        }
+        Ok(plan.with_affected_readers(&self.scan))
     }
 
     /// Resolves enabled/disabled state for a bulk enable request.

@@ -31,11 +31,13 @@ mod links;
 mod migration;
 #[cfg(test)]
 mod scan_tests;
+mod sets;
 
 pub use deletion::{DeleteLocation, DeletePlan, DeleteTarget};
 pub use files::{PackageContents, PackageFile, PackageItem, PackageItemKind, PackageSource};
 pub use links::{LinkChange, LinkPlan};
 pub use migration::MigrationProgress;
+pub use sets::{SkillSet, SkillSetMember};
 
 /// Database shape. `deployments` records every managed link; `migrations`
 /// keeps the backup history; `deleted_variants` tombstones ids that must not
@@ -55,6 +57,13 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS deleted_variants (
         id TEXT PRIMARY KEY NOT NULL REFERENCES variants (id)
     );
+    CREATE TABLE IF NOT EXISTS skill_sets (name TEXT PRIMARY KEY NOT NULL);
+    CREATE TABLE IF NOT EXISTS skill_set_members (
+        set_name TEXT NOT NULL REFERENCES skill_sets (name) ON DELETE CASCADE,
+        variant_id TEXT NOT NULL REFERENCES variants (id),
+        PRIMARY KEY (set_name, variant_id)
+    );
+    CREATE INDEX IF NOT EXISTS skill_set_members_variant ON skill_set_members (variant_id);
 ";
 
 /// A copied skill package stored under `data/skills/<id>/<name>`.
