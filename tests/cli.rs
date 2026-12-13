@@ -1422,6 +1422,99 @@ fn skill_set_install_preflights_and_reuses_local_packages() -> Result<()> {
 }
 
 #[test]
+fn skill_set_install_validates_stored_link_layout_before_registration() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let alpha_source = dir.path().join("alpha");
+    let downloaded = dir.path().join("downloaded");
+    skill(&alpha_source, "alpha", "Alpha")?;
+    std::os::unix::fs::symlink("references/note.md", alpha_source.join("note-link"))?;
+    skill(&downloaded, "beta", "Beta")?;
+    std::os::unix::fs::symlink(
+        "../downloaded/references/note.md",
+        downloaded.join("note-link"),
+    )?;
+    assert_eq!(
+        fs::read_to_string(alpha_source.join("note-link"))?,
+        "Keep package files.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(downloaded.join("note-link"))?,
+        "Keep package files.\n"
+    );
+
+    let environment = Environment::under(home.clone(), None);
+    let install = |sources: &[&Path]| {
+        let mut args = vec![
+            OsString::from("set"),
+            OsString::from("install"),
+            OsString::from("gstack"),
+        ];
+        args.extend(sources.iter().map(|source| source.as_os_str().to_owned()));
+        run(&home, args)
+    };
+
+    let refused = install(&[&alpha_source, &downloaded]);
+    assert!(!refused.status.success());
+    assert!(stdout(&refused).is_empty());
+    let error = stderr(&refused);
+    assert!(
+        error.contains("Could not prepare beta for storage"),
+        "{error}"
+    );
+    assert!(error.contains("note-link"), "{error}");
+    let list = run(&home, ["set", "list"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    assert!(stdout(&list).is_empty());
+    let database = rusqlite::Connection::open(environment.data.join("library.sqlite3"))?;
+    let registered: i64 = database.query_row(
+        "SELECT COUNT(*) FROM variants WHERE name IN ('alpha', 'beta')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(registered, 0);
+    drop(database);
+    assert_eq!(fs::read_dir(environment.data.join("skills"))?.count(), 0);
+
+    let beta_source = dir.path().join("beta");
+    fs::rename(&downloaded, &beta_source)?;
+    fs::remove_file(beta_source.join("note-link"))?;
+    std::os::unix::fs::symlink("../beta/references/note.md", beta_source.join("note-link"))?;
+    let created = install(&[&alpha_source, &beta_source]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    assert_eq!(set_summary(&created), ("gstack".to_owned(), 2));
+    let members = set_members(&created);
+    assert_eq!(members.len(), 2);
+    let alpha = members
+        .iter()
+        .find(|(name, _)| name == "alpha")
+        .expect("alpha member")
+        .1
+        .clone();
+    let beta = members
+        .iter()
+        .find(|(name, _)| name == "beta")
+        .expect("beta member")
+        .1
+        .clone();
+    for (id, name, target) in [
+        (&alpha, "alpha", "references/note.md"),
+        (&beta, "beta", "../beta/references/note.md"),
+    ] {
+        let link = environment
+            .data
+            .join("skills")
+            .join(id)
+            .join(name)
+            .join("note-link");
+        assert_eq!(fs::read_link(&link)?, Path::new(target));
+        assert_eq!(fs::read_to_string(&link)?, "Keep package files.\n");
+    }
+    assert_eq!(fs::read_dir(environment.data.join("skills"))?.count(), 2);
+    Ok(())
+}
+
+#[test]
 fn skill_set_membership_survives_reopen_and_tracks_deletion() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path().join("home");
@@ -1691,6 +1784,14 @@ fn skill_set_membership_survives_reopen_and_tracks_deletion() -> Result<()> {
     assert!(!is_symlink(&link));
     assert!(!stored.exists());
 
+    let database = rusqlite::Connection::open(environment.data.join("library.sqlite3"))?;
+    let remaining: i64 = database.query_row(
+        "SELECT COUNT(*) FROM skill_set_members WHERE variant_id = ?",
+        [alpha.as_str()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(remaining, 0);
+
     let one = run(&home, ["set", "show", "one"]);
     assert!(one.status.success(), "{}", stderr(&one));
     assert_eq!(set_summary(&one), ("one".to_owned(), 0));
@@ -1935,6 +2036,10 @@ fn skill_set_deploy_pins_versions_and_rechecks_membership() -> Result<()> {
         data.join("skills").join(&alpha_two).join("alpha")
     );
 
+    let unmanaged = home.join(".codex/skills/beta");
+    skill(&unmanaged, "beta", "Unmanaged beta")?;
+    let unmanaged_document = fs::read(unmanaged.join("SKILL.md"))?;
+
     let disable = run(
         &home,
         vec![
@@ -1947,6 +2052,7 @@ fn skill_set_deploy_pins_versions_and_rechecks_membership() -> Result<()> {
         ],
     );
     assert!(disable.status.success(), "{}", stderr(&disable));
+    assert!(!stderr(&disable).contains("external copy"));
     let disable_text = stdout(&disable);
     let disable_links: Vec<&str> = disable_text
         .lines()
@@ -1976,6 +2082,22 @@ fn skill_set_deploy_pins_versions_and_rechecks_membership() -> Result<()> {
         fs::read_link(&alpha_link)?,
         data.join("skills").join(&alpha_two).join("alpha")
     );
+    assert_eq!(fs::read(unmanaged.join("SKILL.md"))?, unmanaged_document);
+    let idle = run(
+        &home,
+        vec![
+            OsString::from("deploy"),
+            OsString::from("disable"),
+            OsString::from("set"),
+            OsString::from("gstack"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ],
+    );
+    assert!(idle.status.success(), "{}", stderr(&idle));
+    assert!(stdout(&idle).contains("changed\t0"));
+    assert!(!stdout(&idle).contains("confirm\t"));
+    assert!(stderr(&idle).is_empty());
 
     let created = run(&home, ["set", "create", "empty"]);
     assert!(created.status.success(), "{}", stderr(&created));
@@ -2095,6 +2217,127 @@ fn skill_set_deploy_pins_versions_and_rechecks_membership() -> Result<()> {
     assert!(!extra.status.success());
     assert!(stdout(&extra).is_empty());
     assert!(stderr(&extra).contains("Expected a skill set name followed by one target"));
+    Ok(())
+}
+
+#[test]
+fn skill_set_deploy_reports_committed_cleanup_pending() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::create_dir_all(home.join(".agents/skills"))?;
+    let source = dir.path().join("alpha");
+    skill(&source, "alpha", "Alpha")?;
+    let (_, alpha) = identity(&run(
+        &home,
+        vec![
+            OsString::from("install"),
+            OsString::from("--"),
+            source.as_os_str().to_owned(),
+        ],
+    ))?;
+    let created = run(&home, ["set", "create", "one"]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    let added = run(
+        &home,
+        vec![
+            OsString::from("set"),
+            OsString::from("add"),
+            OsString::from("one"),
+            OsString::from(&alpha),
+        ],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    let environment = Environment::under(home.clone(), None);
+    let database_path = environment.data.join("library.sqlite3");
+    let link = home.join(".agents/skills/alpha");
+    let interrupt = || -> Result<()> {
+        let database = rusqlite::Connection::open(&database_path)?;
+        database.execute_batch(
+            "CREATE TRIGGER interrupt_cleanup BEFORE INSERT ON staging_cleanup
+             BEGIN SELECT RAISE(ABORT, 'test cleanup interruption'); END;",
+        )?;
+        Ok(())
+    };
+    let resume = || -> Result<()> {
+        let database = rusqlite::Connection::open(&database_path)?;
+        database.execute_batch("DROP TRIGGER interrupt_cleanup;")?;
+        Ok(())
+    };
+    let pending_path = |output: &Output| -> String {
+        let text = stderr(output);
+        let field = text
+            .lines()
+            .find_map(|line| line.strip_prefix("pending-cleanup\t"))
+            .expect("pending cleanup line")
+            .split('\t')
+            .next()
+            .expect("pending cleanup path");
+        field
+            .strip_prefix("$'")
+            .and_then(|field| field.strip_suffix('\''))
+            .expect("escaped path")
+            .to_owned()
+    };
+    let deploy = |enable: bool, apply: Option<&str>| {
+        let mut args = vec![OsString::from("deploy")];
+        args.push(OsString::from(if enable { "enable" } else { "disable" }));
+        if let Some(token) = apply {
+            args.push(OsString::from("--apply"));
+            args.push(OsString::from(token));
+            args.push(OsString::from("--"));
+        }
+        args.extend([
+            OsString::from("set"),
+            OsString::from("one"),
+            OsString::from("tool"),
+            OsString::from("Codex"),
+        ]);
+        run(&home, args)
+    };
+
+    let enable_preview = deploy(true, None);
+    assert!(
+        enable_preview.status.success(),
+        "{}",
+        stderr(&enable_preview)
+    );
+    let enable_token = confirm(&enable_preview);
+    interrupt()?;
+    let enabled = deploy(true, Some(enable_token.as_str()));
+    assert!(enabled.status.success(), "{}", stderr(&enabled));
+    assert!(stdout(&enabled).contains("changed\t1"));
+    assert!(!stderr(&enabled).contains("note\t"));
+    assert!(stderr(&enabled).contains("Deployment is awaiting staging cleanup"));
+    assert!(stderr(&enabled).contains("test cleanup interruption"));
+    assert!(is_symlink(&link));
+    let enable_staging = pending_path(&enabled);
+    assert!(enable_staging.contains(".skilldock-"), "{enable_staging}");
+    resume()?;
+
+    let disable_preview = deploy(false, None);
+    assert!(
+        disable_preview.status.success(),
+        "{}",
+        stderr(&disable_preview)
+    );
+    assert!(!Path::new(&enable_staging).exists());
+    let disable_token = confirm(&disable_preview);
+    interrupt()?;
+    let disabled = deploy(false, Some(disable_token.as_str()));
+    assert!(disabled.status.success(), "{}", stderr(&disabled));
+    assert!(stdout(&disabled).contains("changed\t1"));
+    assert!(!stderr(&disabled).contains("note\t"));
+    assert!(stderr(&disabled).contains("Deployment is awaiting staging cleanup"));
+    assert!(stderr(&disabled).contains("test cleanup interruption"));
+    assert!(!is_symlink(&link));
+    let disable_staging = pending_path(&disabled);
+    assert!(disable_staging.contains(".skilldock-"), "{disable_staging}");
+    resume()?;
+
+    let recovered = deploy(false, None);
+    assert!(recovered.status.success(), "{}", stderr(&recovered));
+    assert!(!Path::new(&disable_staging).exists());
     Ok(())
 }
 

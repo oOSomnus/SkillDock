@@ -109,9 +109,15 @@ impl Library {
             ..Report::default()
         };
         for change in plan.changes {
-            report.attempt(change.path.clone(), || {
-                self.apply_link(&change, &scan, aliases.get(&change.path))
-            });
+            let result = self.apply_link(&change, &scan, aliases.get(&change.path));
+            report.record_journal_change(
+                &change.path,
+                result,
+                Text::new(
+                    "Deployment is awaiting staging cleanup",
+                    "部署变更仍在等待清理暂存文件",
+                ),
+            );
         }
         Ok(report)
     }
@@ -131,7 +137,7 @@ impl Library {
         change: &LinkChange,
         scan: &Scan,
         alias_readers: Option<&BTreeSet<String>>,
-    ) -> Result<()> {
+    ) -> Result<journal::ChangeOutcome> {
         let root = scan
             .roots
             .iter()
@@ -234,8 +240,8 @@ impl Library {
                 Ok(())
             },
         )
-        .map(|_| ())
     }
+
     /// Verifies that `path` is still the managed link recorded for `variant`
     /// and `shape`.
     pub(super) fn check_managed(&self, path: &Path, variant: &str, shape: Shape) -> Result<()> {
@@ -288,7 +294,12 @@ impl Snapshot {
         let plan = if enable {
             self.plan_enabling(group, variant, targets)
         } else {
-            self.plan_disabling(group, Some(variant_id), targets.iter().map(String::as_str))
+            self.plan_disabling(
+                group,
+                Some(variant_id),
+                targets.iter().map(String::as_str),
+                true,
+            )
         };
         plan.with_affected_readers(&self.scan)
     }
@@ -313,7 +324,7 @@ impl Snapshot {
             let group_plan = if enable {
                 self.plan_bulk_enabling(group, targets)
             } else {
-                self.plan_disabling(group, None, targets.iter().map(String::as_str))
+                self.plan_disabling(group, None, targets.iter().map(String::as_str), true)
             };
             plan.changes.extend(group_plan.changes);
             plan.notes
@@ -390,6 +401,7 @@ impl Snapshot {
                     group,
                     Some(member.variant_id.as_str()),
                     targets.iter().map(String::as_str),
+                    false,
                 )
             };
             plan.changes.extend(member_plan.changes);
@@ -627,20 +639,23 @@ impl Snapshot {
             .iter()
             .find(|group| group.name == name)
             .map_or_else(LinkPlan::default, |group| {
-                self.plan_disabling(group, None, std::iter::once(target))
+                self.plan_disabling(group, None, std::iter::once(target), true)
                     .with_affected_readers(&self.scan)
             })
     }
 
     /// Plans disabling links for a skill, optionally restricted to one variant.
     ///
-    /// A tool that still reads an unmanaged external copy produces a note:
-    /// disabling the managed link would not remove what the tool sees.
+    /// A tool that still reads an unmanaged external copy produces a note
+    /// when `warn_external` is set: disabling the managed link would not
+    /// remove what the tool sees. A set request passes `false` because that
+    /// copy is outside the saved versions it asked to remove.
     fn plan_disabling<'a>(
         &self,
         group: &SkillGroup,
         variant_id: Option<&str>,
         targets: impl IntoIterator<Item = &'a str>,
+        warn_external: bool,
     ) -> LinkPlan {
         let mut plan = LinkPlan::default();
         let mut changes = BTreeMap::new();
@@ -662,7 +677,8 @@ impl Snapshot {
                             changes.insert(entry.source.path.clone(), change);
                         }
                     }
-                } else if entry.source.target.is_some()
+                } else if warn_external
+                    && entry.source.target.is_some()
                     && entry.source.readers.iter().any(|reader| reader == target)
                 {
                     external = true;

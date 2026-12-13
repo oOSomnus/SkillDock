@@ -407,6 +407,30 @@ impl Report {
             }),
         }
     }
+
+    /// Records a journal-backed change, keeping a committed change whose
+    /// staging cleanup is still pending out of the failure notes.
+    fn record_journal_change(
+        &mut self,
+        path: &Path,
+        result: Result<journal::ChangeOutcome>,
+        cleanup_message: Text,
+    ) {
+        match result {
+            Ok(journal::ChangeOutcome::Complete) => self.changed += 1,
+            Ok(journal::ChangeOutcome::CleanupPending { staging, error }) => {
+                self.changed += 1;
+                self.pending_cleanup.push(Diagnostic {
+                    path: staging,
+                    message: Text::from_error(&error).prefixed(cleanup_message),
+                });
+            }
+            Err(error) => self.notes.push(Diagnostic {
+                path: path.to_owned(),
+                message: Text::from_error(&error),
+            }),
+        }
+    }
 }
 
 /// A managed link recorded in the database.

@@ -148,7 +148,25 @@ impl Library {
             return Ok(variant.clone());
         }
 
-        let id = uuid::Uuid::new_v4().to_string();
+        let staged = self.stage_variant(target, name, shape, digest)?;
+        let variant = self.register_variant(origin, name, staged)?;
+        known.push(variant.clone());
+        Ok(variant)
+    }
+
+    /// Copies a package into a staging directory shaped like its final
+    /// location, then validates the copy as it will be stored.
+    ///
+    /// The stage has the same package basename as `data/skills/<id>/<name>`,
+    /// so a link that leaves the package and reenters it by name resolves
+    /// exactly as it will after publication.
+    fn stage_variant(
+        &self,
+        target: &Path,
+        name: &str,
+        shape: Shape,
+        digest: blake3::Hash,
+    ) -> Result<tempfile::TempDir> {
         let skills = self.environment.data.join("skills");
         let staged = tempfile::Builder::new()
             .prefix(".import-")
@@ -170,6 +188,20 @@ impl Library {
             )
         );
         package::sync_directory(staged.path())?;
+        Ok(staged)
+    }
+
+    /// Publishes a staged package and records its version row.
+    ///
+    /// A failed registration removes the unregistered package again.
+    fn register_variant(
+        &self,
+        origin: &Path,
+        name: &str,
+        staged: tempfile::TempDir,
+    ) -> Result<Variant> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let skills = self.environment.data.join("skills");
         let stored = skills.join(&id);
         fs::rename(staged.path(), &stored)?;
         let register = (|| {
@@ -196,9 +228,7 @@ impl Library {
             }
             return Err(error);
         }
-        let variant = self.variant(id, name.to_owned(), origin.to_owned());
-        known.push(variant.clone());
-        Ok(variant)
+        Ok(self.variant(id, name.to_owned(), origin.to_owned()))
     }
 
     /// Copies one installation into the library without changing its source.
@@ -282,8 +312,9 @@ impl Library {
     /// Installs local package directories and adds their chosen versions to a
     /// set, creating the set when needed.
     ///
-    /// Preflight validates every input and every membership conflict before
-    /// copying. A later failure can leave packages registered individually,
+    /// Preflight validates every input, every membership conflict, and every
+    /// package in its stored layout before anything is registered. A failure
+    /// while publishing can still leave packages registered individually,
     /// but never changes the set.
     pub fn install_skill_set(&mut self, name: &str, directories: &[PathBuf]) -> Result<SkillSet> {
         sets::validate_set_name(name)?;
@@ -344,26 +375,45 @@ impl Library {
         }
 
         let mut additions = BTreeMap::new();
+        let mut staged = Vec::new();
         for (skill_name, install) in &prepared {
             if existing_names.contains(skill_name) {
                 continue;
             }
-            let variant = self
-                .store_variant(
-                    &install.source,
+            if let Some(variant) = self
+                .variants(Some(skill_name))?
+                .into_iter()
+                .find(|variant| variant.digest == Some(install.digest))
+            {
+                additions.insert(skill_name.clone(), variant.id);
+                continue;
+            }
+            let stage = self
+                .stage_variant(
                     &install.source,
                     skill_name,
                     Shape::Directory,
                     install.digest,
-                    &mut self.variants(Some(skill_name))?,
                 )
+                .with_localized(|| {
+                    Text::new(
+                        format!("Could not prepare {skill_name} for storage."),
+                        format!("无法为存储准备 {skill_name}。"),
+                    )
+                })?;
+            staged.push((skill_name.clone(), install.source.clone(), stage));
+        }
+
+        for (skill_name, origin, stage) in staged {
+            let variant = self
+                .register_variant(&origin, &skill_name, stage)
                 .with_localized(|| {
                     Text::new(
                         "The skill set was not changed. Packages already installed remain in the library.",
                         "技能集未改变。已安装的软件包仍保留在资料库中。",
                     )
                 })?;
-            additions.insert(skill_name.clone(), variant.id);
+            additions.insert(skill_name, variant.id);
         }
 
         if current.is_none() || !additions.is_empty() {
